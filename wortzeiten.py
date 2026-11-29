@@ -14,6 +14,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from titel import lade_env
@@ -39,6 +40,20 @@ def gueltige_woerter(woerter, dauer=None):
     return sorted(result, key=lambda w: (w['start'], w['end']))
 
 
+def naht_woerter(bisher, kandidaten, start, ende, toleranz=.5):
+    """Wörter eines überlappenden Ausschnitts für [start, ende) übernehmen.
+
+    Statt unabhängiger Mittelpunkt-Prüfungen je Ausschnitt an der Naht abgleichen:
+    zeitlich deckungsgleiche Wörter, die der vorige Ausschnitt schon hat, fallen weg;
+    knapp vor der Naht liegende Wörter, die dem Vorgänger fehlen, werden übernommen.
+    Alle Zeiten absolut; bisher ist chronologisch."""
+    nahe = [w for w in bisher[-200:] if w['end'] > start-2*toleranz]
+    def deckt(a, b):
+        return min(a['end'], b['end'])-max(a['start'], b['start']) > .5*min(a['end']-a['start'], b['end']-b['start'])
+    return [w for w in kandidaten if start-toleranz <= (w['start']+w['end'])/2 < ende
+            and not any(deckt(w, n) for n in nahe)]
+
+
 def zuordnen(segmente, woerter):
     """Keine lineare Zeitschätzung: nur tatsächlich erkannte, passende Wörter übernehmen."""
     # Bind matching to the segment's actual time window. A repeated phrase hours
@@ -48,8 +63,21 @@ def zuordnen(segmente, woerter):
         from bisect import bisect_left, bisect_right
         ordered=sorted(woerter,key=lambda w:(w['start']+w['end'])/2)
         midpoints=[(w['start']+w['end'])/2 for w in ordered]
-        return [zuordnen([{'text':s['text']}],ordered[
-            bisect_left(midpoints,s['start']-.35):bisect_right(midpoints,s['end']+.35)])[0] for s in segmente]
+        roh=[]
+        for s in segmente:
+            lo,hi=bisect_left(midpoints,s['start']-.35),bisect_right(midpoints,s['end']+.35)
+            roh.append(zuordnen([{'text':s['text']}],[{**w,'_nr':k} for k,w in enumerate(ordered[lo:hi],lo)])[0])
+        # Die Polster überlappen: jedes ASR-Wort gehört höchstens einem Segment, bevorzugt
+        # dem, in dessen eigenem Zeitfenster (oder am nächsten daran) seine Mitte liegt.
+        def abstand(i, nr):
+            return max(segmente[i]['start']-midpoints[nr], midpoints[nr]-segmente[i]['end'], 0)
+        besitzer={}
+        for i,treffer in enumerate(roh):
+            for w in treffer:
+                if w['_nr'] not in besitzer or abstand(i,w['_nr'])<abstand(besitzer[w['_nr']],w['_nr']):
+                    besitzer[w['_nr']]=i
+        return [[{k:v for k,v in w.items() if k!='_nr'} for w in treffer if besitzer[w['_nr']]==i]
+                for i,treffer in enumerate(roh)]
     tokens = [(i, m) for i, s in enumerate(segmente) for m in re.finditer(r'\S+', s['text'])]
     links = [normalwort(m.group()) for _, m in tokens]
     rechts = [normalwort(w['word']) for w in woerter]
@@ -86,9 +114,16 @@ class Wortzeiten:
         self.lock = threading.Lock()
         self.jobs = {}
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='wortzeiten')
-        with sqlite3.connect(self.pfad) as db:
+        with self.db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS wortzeiten (aufnahme TEXT PRIMARY KEY, basis TEXT, daten TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS wortzeiten_teile (aufnahme TEXT, basis TEXT, start INTEGER, daten TEXT, PRIMARY KEY(aufnahme,basis,start))')
+
+    @contextmanager
+    def db(self):
+        # Commit bzw. Rollback wie bisher, die Verbindung aber deterministisch schließen.
+        with closing(sqlite3.connect(self.pfad)) as db:
+            with db:
+                yield db
 
     @staticmethod
     def basis(datei):
@@ -97,7 +132,7 @@ class Wortzeiten:
         return hashlib.sha256(f'{p.name}:{st.st_size}:{st.st_mtime_ns}'.encode()).hexdigest()
 
     def lesen(self, aufnahme, basis):
-        with sqlite3.connect(self.pfad) as db:
+        with self.db() as db:
             row = db.execute('SELECT basis,daten FROM wortzeiten WHERE aufnahme=?', (aufnahme,)).fetchone()
         return json.loads(row[1]) if row and row[0] == basis else None
 
@@ -141,7 +176,7 @@ class Wortzeiten:
             for start in range(0, math.ceil(dauer), 240):
                 ab = max(0, start-1)
                 bis = min(dauer, start+241)
-                with sqlite3.connect(self.pfad) as db:
+                with self.db() as db:
                     teil = db.execute('SELECT daten FROM wortzeiten_teile WHERE aufnahme=? AND basis=? AND start=?',
                                       (aufnahme, basis, start)).fetchone()
                 if teil:
@@ -151,21 +186,23 @@ class Wortzeiten:
                         '-t', str(bis-ab), '-ac', '1', '-ar', '16000', '-f', 'wav', 'pipe:1'],
                         capture_output=True, timeout=180, check=True)
                     daten = self.transkribieren(p.stdout)
-                    with sqlite3.connect(self.pfad) as db:
+                    with self.db() as db:
                         db.execute('INSERT OR REPLACE INTO wortzeiten_teile VALUES (?,?,?,?)',
                                    (aufnahme, basis, start, json.dumps(daten)))
-                for w in gueltige_woerter(daten.get('words') or [], bis-ab):
-                    mitte = (w['start']+w['end'])/2+ab
-                    if start <= mitte < min(start+240, dauer):
-                        woerter.append({**w, 'start': round(w['start']+ab, 3), 'end': round(w['end']+ab, 3)})
+                kandidaten = [{**w, 'start': round(w['start']+ab, 3), 'end': round(w['end']+ab, 3)}
+                              for w in gueltige_woerter(daten.get('words') or [], bis-ab)]
+                woerter.extend(naht_woerter(woerter, kandidaten, start, min(start+240, dauer)))
                 with self.lock:
                     self.jobs[key] = {'status': 'laeuft', 'fortschritt': min(99, round(100*bis/dauer))}
             if not woerter:
+                # Gecachte Antworten ohne Wortzeiten würden jeden Neuversuch wiederholen.
+                with self.db() as db:
+                    db.execute('DELETE FROM wortzeiten_teile WHERE aufnahme=? AND basis=?', (aufnahme, basis))
                 raise ValueError('Es wurden keine verlässlichen Wortzeiten erkannt.')
             if basis != self.basis(datei):
                 raise ValueError('Die Audiodatei wurde inzwischen geändert. Bitte erneut starten.')
             result = {'duration': dauer, 'words': gueltige_woerter(woerter, dauer)}
-            with sqlite3.connect(self.pfad) as db:
+            with self.db() as db:
                 db.execute('INSERT OR REPLACE INTO wortzeiten VALUES (?,?,?)', (aufnahme, basis, json.dumps(result)))
                 db.execute('DELETE FROM wortzeiten_teile WHERE aufnahme=?', (aufnahme,))
             with self.lock:

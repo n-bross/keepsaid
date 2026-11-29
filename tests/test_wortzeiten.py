@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 import test_aufteilung
 from review_server import Handler
-from wortzeiten import Wortzeiten, gueltige_woerter, neue_segmente, zuordnen
+from asr_abschnitte import abschnitt
+from wortzeiten import Wortzeiten, gueltige_woerter, naht_woerter, neue_segmente, zuordnen
 
 
 class WortzeitenTest(unittest.TestCase):
@@ -123,6 +124,55 @@ class WortzeitenTest(unittest.TestCase):
             self.assertIn(b'timestamp_granularities[]', body)
             self.assertIn(b'word', body)
             self.assertIn(b'RIFFtest', body)
+
+
+    def test_ueberlappende_fenster_vergeben_ein_wort_nur_einmal(self):
+        segmente = [{'start': 0, 'end': 2, 'text': 'gut ja'}, {'start': 2, 'end': 4, 'text': 'ja okay'}]
+        worte = [{'word': 'gut', 'start': .5, 'end': 1}, {'word': 'ja', 'start': 2.05, 'end': 2.25},
+                 {'word': 'okay', 'start': 2.5, 'end': 3}]
+        result = zuordnen(segmente, worte)
+        self.assertEqual([w['word'] for w in result[0]], ['gut'])
+        self.assertEqual([w['word'] for w in result[1]], ['ja', 'okay'])
+        self.assertNotIn('_nr', result[1][0])
+
+    def test_naht_verwirft_doppelte_und_rettet_verlorene_woerter(self):
+        bisher = [{'word': 'Hallo', 'start': 239.7, 'end': 240.2}]
+        kandidaten = [{'word': 'Hallo', 'start': 239.75, 'end': 240.3}, {'word': 'Welt', 'start': 240.4, 'end': 240.9}]
+        self.assertEqual([w['word'] for w in naht_woerter(bisher, kandidaten, 240, 480)], ['Welt'])
+        # Vorgänger hatte das Wort (Mitte knapp hinter der Naht) verworfen: nicht beide verlieren.
+        self.assertEqual([w['word'] for w in naht_woerter([], kandidaten[:1], 240, 480)], ['Hallo'])
+
+    def test_abschnitt_faellt_pro_segment_auf_mittelpunkt_zurueck(self):
+        result = {'segments': [{'start': 0, 'end': 2, 'text': 'Hallo Welt'}, {'start': 3, 'end': 5, 'text': 'ohne Zeiten'}],
+                  'words': [{'word': 'Hallo', 'start': .2, 'end': .6}, {'word': 'Welt', 'start': .8, 'end': 1.2}]}
+        segmente, woerter = abschnitt(result, 0, 0, 240, 300)
+        self.assertEqual([s['text'] for s in segmente], ['Hallo Welt', 'ohne Zeiten'])
+        self.assertEqual(len(woerter), 2)
+        # Segment mit gültigen Wörtern, die einem anderen Ausschnitt gehören: kein Fallback.
+        segmente, _ = abschnitt(result, 0, 1.5, 240, 300)
+        self.assertEqual([s['text'] for s in segmente], ['ohne Zeiten'])
+
+    def test_abschnitt_gleicht_naht_mit_vorgaenger_ab(self):
+        result = {'segments': [{'start': 0, 'end': 3, 'text': 'Hallo Welt'}],
+                  'words': [{'word': 'Hallo', 'start': .75, 'end': 1.3}, {'word': 'Welt', 'start': 1.4, 'end': 1.9}]}
+        bisher = [{'word': 'Hallo', 'start': 239.7, 'end': 240.2}]
+        segmente, woerter = abschnitt(result, 239, 240, 480, 600, bisher=bisher)
+        self.assertEqual([w['word'] for w in woerter], ['Welt'])
+        self.assertEqual(segmente[0]['text'], 'Welt')
+
+    def test_leeres_ergebnis_verwirft_chunk_cache(self):
+        import sqlite3
+        import types
+        service = self.app.wortzeiten
+        path = self.root/'audio/test.wav'
+        basis = service.basis(path)
+        with patch('wortzeiten.subprocess.check_output', return_value=b'{"format":{"duration":10}}'), \
+             patch('wortzeiten.subprocess.run', return_value=types.SimpleNamespace(stdout=b'RIFF')), \
+             patch.object(Wortzeiten, 'transkribieren', return_value={'words': []}):
+            service.verarbeiten('test', str(path), basis)
+        self.assertEqual(service.status('test', basis)['status'], 'fehler')
+        with sqlite3.connect(service.pfad) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM wortzeiten_teile').fetchone()[0], 0)
 
 
 if __name__ == '__main__':
