@@ -70,7 +70,7 @@ class AufteilungTest(unittest.TestCase):
 
     def test_ungueltige_bereiche_ohne_schreiben(self):
         for overrides in [{'start': -1}, {'ende': 21}, {'start': 8, 'ende': 8},
-                          {'start': 'nan'}, {'ende': 'inf'}, {'start': True},
+                          {'start': 'nan'}, {'ende': 'inf'}, {'start': True}, {'ende': 10 ** 400},
                           {'quelle': 'fehlt'}, {'ziel': 's1'}, {'name': ' '},
                           {'name': 'x' * 121}, {'start': 10, 'ende': 12}]:
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):

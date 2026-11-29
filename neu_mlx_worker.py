@@ -46,7 +46,8 @@ def api(path,data=None):
 
 def process(job):
     import mlx_whisper
-    audio=WORK/job['datei'];part=WORK/'chunk.wav';checkpoint=WORK/(job['basis']+'.json')
+    # Wie der Checkpoint nach basis schlüsseln: eine neue Audiofassung lädt immer neu.
+    audio=WORK/(job['basis']+Path(job['datei']).suffix);part=WORK/'chunk.wav';checkpoint=WORK/(job['basis']+'.json')
     if not audio.exists():
         log('Lade Aufnahme',job['name'],f"({job['dauer']:.1f} s)")
         temp=audio.with_suffix(audio.suffix+'.download')
@@ -79,6 +80,43 @@ def process(job):
     audio.unlink(missing_ok=True);part.unlink(missing_ok=True);checkpoint.unlink(missing_ok=True)
 
 
+def atomic_write(path,text):
+    temp=path.with_suffix('.tmp');temp.write_text(text);temp.replace(path)
+
+
+def auftrag_lesen(current):
+    """Gespeicherten Auftrag laden; eine kaputte Datei (z.B. Abbruch beim Schreiben) verwerfen."""
+    if not current.exists():return None
+    try:
+        job=json.loads(current.read_text())
+        if isinstance(job,dict) and all(k in job for k in ('name','basis','token','datei','dauer')):return job
+    except (OSError,ValueError):pass
+    log('Gespeicherter Auftrag ist unlesbar, verwerfe ihn.');current.unlink(missing_ok=True)
+    return None
+
+
+def fehlergrund(e):
+    """Begründung aus der Fehlerantwort des Servers ({'error': ...})."""
+    try:
+        raw=e.read()
+        if e.headers.get('Content-Encoding')=='gzip':raw=gzip.decompress(raw)
+        return str(json.loads(raw).get('error') or '')[:300]
+    except Exception:return ''
+
+
+# Diese Antworten von neutransk.lokal_ergebnis bedeuten: Lease bzw. Audiofassung ist nicht mehr gültig.
+LEASE_KONFLIKT=('Lokaler Auftrag wurde inzwischen geändert.','Audiodatei wurde inzwischen geändert.')
+
+
+def verwerfen(job,current,checkpoint=True):
+    """Lokalen Auftrag samt Audio-Cache löschen; mit checkpoint=True auch den Zwischenstand,
+    damit ein abgelehntes Ergebnis nicht unverändert erneut gesendet wird."""
+    current.unlink(missing_ok=True)
+    if job and isinstance(job.get('basis'),str) and job['basis'].isalnum():
+        (WORK/(job['basis']+Path(str(job.get('datei',''))).suffix)).unlink(missing_ok=True)
+        if checkpoint:(WORK/(job['basis']+'.json')).unlink(missing_ok=True)
+
+
 def main():
     os.umask(0o077);WORK.mkdir(parents=True,exist_ok=True)
     local_lock=open(WORK/'.lokal.lock','w')
@@ -86,28 +124,38 @@ def main():
     except BlockingIOError:return
     current=WORK/'auftrag.json'
     while True:
+        pause=0
+        # Wartezeiten immer erst nach Verlassen der GPU-Sperre, damit andere Worker weiterarbeiten.
         with open(ROOT/'work/.worker.lock','a') as lock:
             try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError:time.sleep(30);continue
-            try:
-                job=json.loads(current.read_text()) if current.exists() else api('api/neu-lokal',{'aktion':'holen'})['job']
-                if not job:
-                    stats=api('api/neutranskription')
-                    if stats['gesamt'] and stats['fertig']==stats['gesamt']:
-                        log('Alle Aufnahmen fertig.');return
-                    fcntl.flock(lock,fcntl.LOCK_UN)
-                    time.sleep(30);continue
-                current.write_text(json.dumps(job))
-                process(job)
-                current.unlink(missing_ok=True)
-            except urllib.error.HTTPError as e:
-                if e.code in [400,409]:
-                    log('Auftrag wurde geändert, suche nächsten.');current.unlink(missing_ok=True)
-                else:log('Verbindung unterbrochen, neuer Versuch folgt.',e.code)
-                time.sleep(30)
-            except Exception as exc:
-                log('Pausiert, setzt in einer Minute fort:',type(exc).__name__,str(exc)[:300])
-                time.sleep(60)
+            except BlockingIOError:pause=30
+            job=None
+            if not pause:
+                try:
+                    job=auftrag_lesen(current) or api('api/neu-lokal',{'aktion':'holen'})['job']
+                    if not job:
+                        stats=api('api/neutranskription')
+                        if stats['gesamt'] and stats['fertig']==stats['gesamt']:
+                            log('Alle Aufnahmen fertig.');return
+                        pause=30
+                    else:
+                        atomic_write(current,json.dumps(job))
+                        process(job)
+                        current.unlink(missing_ok=True)
+                except urllib.error.HTTPError as e:
+                    grund=fehlergrund(e) if e.code in (400,409) else ''
+                    if e.code==409 or grund in LEASE_KONFLIKT:
+                        # Checkpoint bleibt: bei gleicher basis ist er weiter gültig.
+                        log('Auftrag wurde geändert, suche nächsten.',grund);verwerfen(job,current,checkpoint=False)
+                    elif e.code==400:
+                        log('Server hat den Auftrag abgelehnt, verwerfe lokalen Stand:',job and job.get('name'),grund or '(ohne Grund)')
+                        verwerfen(job,current)
+                    else:log('Verbindung unterbrochen, neuer Versuch folgt.',e.code)
+                    pause=30
+                except Exception as exc:
+                    log('Pausiert, setzt in einer Minute fort:',type(exc).__name__,str(exc)[:300])
+                    pause=60
+        if pause:time.sleep(pause)
 
 
 if __name__=='__main__':main()

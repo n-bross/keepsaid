@@ -8,17 +8,16 @@ der zur Wirklichkeit passt.
     python kalibrieren.py <name-ohne-endung> [weitere ...]
 """
 
-import json
-import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from worker_mac import (SHARE, WORK, holen, liste, log, modelle_sicherstellen,  # noqa: E402
-                        nach_wav, zeit)
+from worker_mac import (AUDIO_ENDUNGEN, WORK, holen, liste, log,  # noqa: E402
+                        modelle_sicherstellen, nach_wav, zeit)
 
 SCHWELLEN = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 
@@ -51,34 +50,48 @@ def laufen(samples: np.ndarray, seg: Path, emb: Path, schwelle: float) -> dict:
     }
 
 
+def audio_dateien(dateien: list[str]) -> dict[str, list[str]]:
+    """Name ohne Endung → alle passenden Audiodateien (mehrere = mehrdeutig)."""
+    nach_name: dict[str, list[str]] = {}
+    for f in dateien:
+        if Path(f).suffix.lower() in AUDIO_ENDUNGEN:
+            nach_name.setdefault(Path(f).stem, []).append(Path(f).name)
+    return nach_name
+
+
 def main() -> int:
     namen = sys.argv[1:]
     if not namen:
         print(__doc__)
         return 2
     seg, emb = modelle_sicherstellen()
-    WORK.mkdir(exist_ok=True)
-    dateien = {Path(f).stem: Path(f).suffix for f in liste("audio")}
+    WORK.mkdir(parents=True, exist_ok=True)
+    dateien = audio_dateien(liste("audio"))
+    fehlend = 0
 
-    for name in namen:
-        endung = dateien.get(name)
-        if not endung:
-            log(f"nicht gefunden: {name}")
-            continue
-        quelle, wav = WORK / f"{name}{endung}", WORK / f"{name}.16k.wav"
-        try:
-            holen(f"audio/{name}{endung}", quelle)
-            samples = nach_wav(quelle, wav)
-            log(f"{name}: {zeit(len(samples) / 16000)} Audio")
-            for schwelle in SCHWELLEN:
-                r = laufen(samples, seg, emb, schwelle)
-                log(f"  Schwelle {schwelle}: {r['sprecher']:3d} Sprecher "
-                    f"({r['sprecher_ueber_5prozent']} über 5 % Redeanteil), "
-                    f"Anteile {r['top5_anteile']}, {r['sekunden']}s")
-        finally:
-            quelle.unlink(missing_ok=True)
-            wav.unlink(missing_ok=True)
-    return 0
+    # Eigenes Arbeitsverzeichnis je Lauf: kollidiert nicht mit worker_mac.py.
+    with tempfile.TemporaryDirectory(prefix="kalibrieren.", dir=WORK) as tmp:
+        for name in namen:
+            treffer = dateien.get(name, [])
+            if len(treffer) != 1:
+                log(f"nicht gefunden: {name}" if not treffer
+                    else f"mehrdeutig: {name} ({', '.join(sorted(treffer))}), übersprungen")
+                fehlend += 1
+                continue
+            quelle, wav = Path(tmp) / treffer[0], Path(tmp) / f"{name}.16k.wav"
+            try:
+                holen(f"audio/{treffer[0]}", quelle)
+                samples = nach_wav(quelle, wav)
+                log(f"{name}: {zeit(len(samples) / 16000)} Audio")
+                for schwelle in SCHWELLEN:
+                    r = laufen(samples, seg, emb, schwelle)
+                    log(f"  Schwelle {schwelle}: {r['sprecher']:3d} Sprecher "
+                        f"({r['sprecher_ueber_5prozent']} über 5 % Redeanteil), "
+                        f"Anteile {r['top5_anteile']}, {r['sekunden']}s")
+            finally:
+                quelle.unlink(missing_ok=True)
+                wav.unlink(missing_ok=True)
+    return 1 if fehlend else 0
 
 
 if __name__ == "__main__":

@@ -7,7 +7,11 @@ import math
 def zeitwert(wert):
     if isinstance(wert, bool):
         raise ValueError('Bitte eine gültige Zeit eingeben.')
-    zahl = float(wert)
+    try:
+        zahl = float(wert)
+    except OverflowError as exc:
+        # Sehr große JSON-Ganzzahlen; der Server antwortet nur auf ValueError mit HTTP 400.
+        raise ValueError('Zeiten müssen endlich und mindestens 0 sein.') from exc
     if not math.isfinite(zahl) or zahl < 0:
         raise ValueError('Zeiten müssen endlich und mindestens 0 sein.')
     return zahl

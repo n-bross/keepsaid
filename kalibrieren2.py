@@ -12,6 +12,7 @@ stimmprofile/kalibrierung.json, damit der Server es auswerten kann.
 
 import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -20,6 +21,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from worker_mac import (MODELL_DIR, WORK, hochladen, holen, liste, log,  # noqa: E402
                         modelle_sicherstellen, nach_wav, zeit)
+from kalibrieren import audio_dateien  # noqa: E402
 
 BASIS_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/")
 
@@ -39,7 +41,15 @@ def modell_holen(dateiname: str) -> Path:
     ziel = MODELL_DIR / dateiname
     if not ziel.exists():
         log(f"lade {dateiname}")
-        urllib.request.urlretrieve(BASIS_URL + dateiname, ziel)
+        # Erst nach vollständigem Download umbenennen: ein Abbruch hinterlässt kein halbes Modell.
+        with tempfile.NamedTemporaryFile(dir=MODELL_DIR, prefix=dateiname + ".", suffix=".part",
+                                         delete=False) as f:
+            temp = Path(f.name)
+        try:
+            urllib.request.urlretrieve(BASIS_URL + dateiname, temp)
+            temp.replace(ziel)
+        finally:
+            temp.unlink(missing_ok=True)
     return ziel
 
 
@@ -75,40 +85,48 @@ def main() -> int:
         return 2
 
     seg, _ = modelle_sicherstellen()
-    WORK.mkdir(exist_ok=True)
-    dateien = {Path(f).stem: Path(f).suffix for f in liste("audio")}
+    WORK.mkdir(parents=True, exist_ok=True)
+    dateien = audio_dateien(liste("audio"))
     ergebnisse = []
+    fehlend = 0
 
-    for name in namen:
-        endung = dateien.get(name)
-        if not endung:
-            log(f"nicht gefunden: {name}")
-            continue
-        quelle, wav = WORK / f"{name}{endung}", WORK / f"{name}.16k.wav"
-        try:
-            holen(f"audio/{name}{endung}", quelle)
-            samples = nach_wav(quelle, wav)
-            log(f"=== {name}: {zeit(len(samples) / 16000)} Audio")
-            for kurz, datei in EMB_MODELLE.items():
-                emb = modell_holen(datei)
-                for schwelle in SCHWELLEN:
-                    r = laufen(samples, seg, emb, schwelle)
-                    r.update(aufnahme=name, modell=kurz, schwelle=schwelle)
-                    ergebnisse.append(r)
-                    log(f"  {kurz:15s} Schwelle {schwelle}: {r['sprecher']:3d} Sprecher "
-                        f"({r['sprecher_ueber_5prozent']} über 5 %), Anteile {r['top5_anteile']}, "
-                        f"{r['sekunden']}s")
-        finally:
-            quelle.unlink(missing_ok=True)
-            wav.unlink(missing_ok=True)
+    # Eigenes Arbeitsverzeichnis je Lauf: kollidiert nicht mit worker_mac.py.
+    with tempfile.TemporaryDirectory(prefix="kalibrieren2.", dir=WORK) as tmp:
+        for name in namen:
+            treffer = dateien.get(name, [])
+            if len(treffer) != 1:
+                log(f"nicht gefunden: {name}" if not treffer
+                    else f"mehrdeutig: {name} ({', '.join(sorted(treffer))}), übersprungen")
+                fehlend += 1
+                continue
+            quelle, wav = Path(tmp) / treffer[0], Path(tmp) / f"{name}.16k.wav"
+            try:
+                holen(f"audio/{treffer[0]}", quelle)
+                samples = nach_wav(quelle, wav)
+                log(f"=== {name}: {zeit(len(samples) / 16000)} Audio")
+                for kurz, datei in EMB_MODELLE.items():
+                    emb = modell_holen(datei)
+                    for schwelle in SCHWELLEN:
+                        r = laufen(samples, seg, emb, schwelle)
+                        r.update(aufnahme=name, modell=kurz, schwelle=schwelle)
+                        ergebnisse.append(r)
+                        log(f"  {kurz:15s} Schwelle {schwelle}: {r['sprecher']:3d} Sprecher "
+                            f"({r['sprecher_ueber_5prozent']} über 5 %), Anteile {r['top5_anteile']}, "
+                            f"{r['sekunden']}s")
+            finally:
+                quelle.unlink(missing_ok=True)
+                wav.unlink(missing_ok=True)
 
-    pfad = WORK / "kalibrierung.json"
-    pfad.write_text(json.dumps({"erstellt": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                "ergebnisse": ergebnisse}, ensure_ascii=False, indent=2), encoding="utf-8")
-    hochladen(pfad, "stimmprofile")
-    pfad.unlink(missing_ok=True)
+        if not ergebnisse:
+            # Den vorhandenen Bericht auf dem Share nicht durch einen leeren ersetzen.
+            log("keine Kalibrierung durchgeführt, nichts hochgeladen")
+            return 1
+        pfad = Path(tmp) / "kalibrierung.json"
+        pfad.write_text(json.dumps({"erstellt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                    "ergebnisse": ergebnisse}, ensure_ascii=False, indent=2), encoding="utf-8")
+        hochladen(pfad, "stimmprofile")
     log("Tabelle liegt auf dem Share: stimmprofile/kalibrierung.json")
-    return 0
+    return 1 if fehlend else 0
 
 
 if __name__ == "__main__":

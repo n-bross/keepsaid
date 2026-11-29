@@ -48,23 +48,38 @@ def enhance(job):
     process=subprocess.Popen([str(ROOT/'tools/speech-lab/.venv/bin/python'),'-u',
         str(ROOT/'scripts/mossformer_filter.py'),str(source),str(folder)],cwd=ROOT,
         stdout=subprocess.PIPE,text=True)
-    for line in process.stdout:
-        try:d=json.loads(line)
-        except ValueError:
-            log(line.strip()[:180]);continue
-        if 'fortschritt' in d:
-            log('MossFormer2',job['name'],d['fortschritt'])
-            update(job,'laeuft',fortschritt=d['fortschritt'])
-    if process.wait():raise RuntimeError('MossFormer2 abgebrochen; Abschnitte bleiben gespeichert.')
+    try:
+        for line in process.stdout:
+            try:d=json.loads(line)
+            except ValueError:
+                log(line.strip()[:180]);continue
+            if 'fortschritt' in d:
+                log('MossFormer2',job['name'],d['fortschritt'])
+                update(job,'laeuft',fortschritt=d['fortschritt'])
+        code=process.wait()
+    except BaseException:
+        # Filter beenden, bevor der Aufrufer die GPU-Sperre freigibt.
+        process.terminate()
+        try:process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill();process.wait()
+        raise
+    finally:
+        process.stdout.close()
+    if code:raise RuntimeError('MossFormer2 abgebrochen; Abschnitte bleiben gespeichert.')
     # Publish complete assets atomically; filenames are server-generated SHA256 values.
     for suffix in ('.flac','.mp3'):
         name=job['basis']+suffix
         subprocess.run(['scp',str(folder/('clean'+suffix)),SSH_HOST+':'+REMOTE+name+'.partial'],check=True)
         subprocess.run(['ssh',SSH_HOST,f'chmod 644 {REMOTE}{name}.partial && mv {REMOTE}{name}.partial {REMOTE}{name}'],check=True)
     update(job,'bereit')
-    source.unlink(missing_ok=True)
-    for p in folder.glob('[0-9]*.flac'):p.unlink()
-    (folder/'clean.mp3').unlink(missing_ok=True)
+    # Ab hier ist der Auftrag veröffentlicht; Aufräumen ist nur noch best effort.
+    try:
+        source.unlink(missing_ok=True)
+        for p in folder.glob('[0-9]*.flac'):p.unlink(missing_ok=True)
+        (folder/'clean.mp3').unlink(missing_ok=True)
+    except OSError as exc:
+        log('Lokales Aufräumen fehlgeschlagen:',type(exc).__name__,str(exc)[:250])
 
 
 def transcribe(job):
@@ -84,7 +99,7 @@ def transcribe(job):
             import mlx_whisper
             result=mlx_whisper.transcribe(str(part),path_or_hf_repo=MODEL,language='de',
                 condition_on_previous_text=False,word_timestamps=True,temperature=0.0)
-        accepted,words=abschnitt(result,ab,start,min(start+240,duration),duration)
+        accepted,words=abschnitt(result,ab,start,min(start+240,duration),duration,bisher=state['words'])
         state['words'].extend(words)
         state['segments'].extend(accepted);state['next']=start+240
         atomic(checkpoint,state)
@@ -103,10 +118,15 @@ def main():
     with open(WORK/'.lock','a') as lock:
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return
+        # Lokaler Backoff, falls der Server den Fehlerstatus (samt retry) nicht angenommen hat.
+        lokal_pause={}
         while True:
             job=None
             try:
-                jobs=api('api/moss',{'aktion':'holen'})['jobs']
+                jetzt=time.time()
+                lokal_pause={k:v for k,v in lokal_pause.items() if v>jetzt}
+                jobs=[j for j in api('api/moss',{'aktion':'holen'})['jobs']
+                      if (j['name'],j['anbieter'],j['basis']) not in lokal_pause]
                 if not jobs:
                     stats=api('api/moss')
                     if all(s['gesamt'] and s['fertig']==s['gesamt'] for s in stats.values()):
@@ -121,15 +141,22 @@ def main():
                     if job['anbieter']=='filter':enhance(job)
                     else:transcribe(job)
                 # Both transcripts are remote and durable; discard this recording's local cache.
+                # Der Auftrag ist schon als bereit veröffentlicht: Fehler hier nur loggen.
                 if job['anbieter'] in ('macbook','groq'):
-                    states=api('api/moss-fassung?'+urllib.parse.urlencode({'name':job['name'],'anbieter':'groq' if job['anbieter']=='macbook' else 'macbook'}))
-                    if states['status']=='bereit':shutil.rmtree(WORK/job['basis'],ignore_errors=True)
+                    try:
+                        states=api('api/moss-fassung?'+urllib.parse.urlencode({'name':job['name'],'anbieter':'groq' if job['anbieter']=='macbook' else 'macbook'}))
+                        if states['status']=='bereit':shutil.rmtree(WORK/job['basis'],ignore_errors=True)
+                    except Exception as exc:
+                        log('Cache-Aufräumen übersprungen:',type(exc).__name__,str(exc)[:250])
                 log('Fertig',job['anbieter'],job['name'])
             except Exception as exc:
                 log('Wiederholung folgt:',type(exc).__name__,str(exc)[:250])
                 if job:
-                    try:update(job,'fehler',error=str(exc)[:250],retry=3600 if job['anbieter']=='groq' else 120)
-                    except Exception:pass
+                    retry=3600 if job['anbieter']=='groq' else 120
+                    try:update(job,'fehler',error=str(exc)[:250],retry=retry)
+                    except Exception as fehler:
+                        log('Fehlerstatus nicht gespeichert, pausiere Auftrag lokal:',type(fehler).__name__,str(fehler)[:250])
+                        lokal_pause[(job['name'],job['anbieter'],job['basis'])]=time.time()+retry
                 time.sleep(10)
 
 

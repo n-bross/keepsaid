@@ -1,12 +1,31 @@
+import os
 import tempfile
 import json
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 import numpy as np
 
+import titel as titel_modul
 import worker_mac as worker
 from titel import erstelle_titel
+
+
+def groq_modul():
+    """Ersatz für das groq-Paket: Tests brauchen weder das SDK noch echte Requests."""
+    modul = types.ModuleType("groq")
+    modul.Groq = MagicMock()
+    modul.APIError = type("APIError", (Exception,), {})
+    return modul
+
+
+def wav_mock(samples):
+    """nach_wav-Ersatz, der wie das Original die WAV im Arbeitsverzeichnis anlegt."""
+    def nach_wav(quelle, ziel):
+        ziel.write_bytes(b"RIFF" + b"\x00" * 100)
+        return samples
+    return nach_wav
 
 
 class GroqIntegrationTest(unittest.TestCase):
@@ -18,7 +37,11 @@ class GroqIntegrationTest(unittest.TestCase):
     def test_titel_mit_groq_mock(self):
         mock_response = MagicMock()
         mock_response.choices = [MagicMock(message=MagicMock(content="Kurzer Test Titel"))]
-        with patch("groq.Groq") as mock_client:
+        groq = groq_modul()
+        mock_client = groq.Groq
+        # Eigener Titel-Cache statt review/titel.sqlite3 im Checkout.
+        with patch.dict("sys.modules", {"groq": groq}), patch.object(titel_modul, "BASIS", self.root), \
+             patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test"}):
             mock_client.return_value.chat.completions.create.return_value = mock_response
             titel = erstelle_titel("test_aufnahme_1", "Das ist ein längerer Text über das Thema Programmierung und KI-Modelle in Python.")
             self.assertEqual(titel, "Kurzer Test Titel")
@@ -33,19 +56,19 @@ class GroqIntegrationTest(unittest.TestCase):
         def upload(path, folder):
             uploaded[path.name] = path.read_text()
         
+        groq = groq_modul()
+        mock_client = groq.Groq
         with patch.object(worker, "WORK", self.root), \
              patch.object(worker, "holen"), \
              patch.object(worker, "hochladen", side_effect=upload), \
-             patch.object(worker, "nach_wav", return_value=samples), \
+             patch.object(worker, "nach_wav", side_effect=wav_mock(samples)), \
              patch.object(worker, "modelle_sicherstellen", return_value=(None, None)), \
              patch.object(worker, "diarisieren", return_value=[]), \
              patch.object(worker, "erstelle_titel", return_value="Test Titel"), \
-             patch("groq.Groq") as mock_client:
-            
+             patch.object(worker, "GROQ_API_KEY", "gsk_test"), \
+             patch.dict("sys.modules", {"groq": groq}):
+
             mock_client.return_value.audio.transcriptions.create.return_value = mock_res
-            # Erstelle Dummy-WAV damit die Datei-Existenzprüfung greift
-            (self.root / "kurz.16k.wav").write_bytes(b"RIFF" + b"\x00" * 100)
-            
             summary = worker.verarbeite("kurz", ".wav", "schnell", False)
             self.assertEqual(summary["modell"], "groq/whisper-large-v3-turbo")
             self.assertEqual(summary["segmente"], 1)
@@ -62,13 +85,12 @@ class GroqIntegrationTest(unittest.TestCase):
         with patch.object(worker, "WORK", self.root), \
              patch.object(worker, "holen"), \
              patch.object(worker, "hochladen"), \
-             patch.object(worker, "nach_wav", return_value=samples), \
+             patch.object(worker, "nach_wav", side_effect=wav_mock(samples)), \
              patch.object(worker, "modelle_sicherstellen", return_value=(None, None)), \
              patch.object(worker, "diarisieren", return_value=[]), \
              patch.object(worker, "erstelle_titel", return_value="Test Titel"), \
              patch.dict("sys.modules", {"mlx_whisper": mock_mlx}):
 
-            (self.root / "lang.16k.wav").write_bytes(b"RIFF" + b"\x00" * 100)
             summary = worker.verarbeite("lang", ".wav", "schnell", False)
             self.assertEqual(summary["modell"], "mlx-community/whisper-large-v3-turbo")
             self.assertTrue(mock_mlx.transcribe.call_args.kwargs["word_timestamps"])
@@ -81,18 +103,19 @@ class GroqIntegrationTest(unittest.TestCase):
         mock_res.words = []
         diar = MagicMock(return_value=[{"start": 1.0, "end": 4.0, "speaker": "speaker1"}])
         abdruck = MagicMock(return_value={})
+        groq = groq_modul()
+        mock_client = groq.Groq
         with patch.object(worker, "WORK", self.root), \
              patch.object(worker, "holen"), \
              patch.object(worker, "hochladen"), \
-             patch.object(worker, "nach_wav", return_value=samples), \
+             patch.object(worker, "nach_wav", side_effect=wav_mock(samples)), \
              patch.object(worker, "modelle_sicherstellen", return_value=(None, None)), \
              patch.object(worker, "diarisieren", diar), \
              patch.object(worker, "stimmabdruecke", abdruck), \
              patch.object(worker, "erstelle_titel", return_value=None), \
              patch.object(worker, "GROQ_API_KEY", "gsk_test"), \
-             patch("groq.Groq") as mock_client:
+             patch.dict("sys.modules", {"groq": groq}):
             mock_client.return_value.audio.transcriptions.create.return_value = mock_res
-            (self.root / "x.16k.wav").write_bytes(b"RIFF")
             summary = worker.verarbeite("x", ".wav", "schnell", True, lokal="nie")
         return summary, diar, abdruck
 

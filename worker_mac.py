@@ -19,6 +19,7 @@ import argparse
 import fcntl
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import subprocess
@@ -34,7 +35,7 @@ import numpy as np
 from stimmen import Stimmen
 from titel import erstelle_titel
 
-from keepsaid_config import env, DEFAULT_SHARE
+from keepsaid_config import env, load_env, DEFAULT_SHARE
 from wortzeiten import neue_segmente
 from rauschfilter import wav_bereinigen, VERSION as RAUSCHFILTER_VERSION
 
@@ -53,13 +54,7 @@ MODELL_DIR = BASIS / "modelle"
 
 
 def lade_env() -> None:
-    env_pfad = BASIS / ".env"
-    if env_pfad.exists():
-        for zeile in env_pfad.read_text(encoding="utf-8").splitlines():
-            zeile = zeile.strip()
-            if zeile and not zeile.startswith("#") and "=" in zeile:
-                k, v = zeile.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip("'\""))
+    load_env(BASIS / ".env")
 
 
 lade_env()
@@ -146,7 +141,6 @@ def liste(ordner: str) -> list[str]:
                 raise
             log(f"Warnung: Abruf {ordner}/?ls fehlgeschlagen ({exc}), Versuch {versuch}/3 in {5 * versuch}s...")
             time.sleep(5 * versuch)
-    return []
 
 
 def holen(pfad: str, ziel: Path) -> None:
@@ -223,16 +217,19 @@ def stimmabdruecke(samples: np.ndarray, sprecher_segmente: list[dict], emb: Path
         gesamt = sum(s["end"] - s["start"] for s in segmente)
         vektoren, genutzt = [], 0.0
         for s in sorted(segmente, key=lambda x: x["end"] - x["start"], reverse=True):
-            if genutzt >= PROFIL_SEKUNDEN:
+            rest = PROFIL_SEKUNDEN - genutzt
+            if rest < 0.5:
                 break
-            stueck = samples[int(s["start"] * 16000):int(s["end"] * 16000)]
+            # Auch ein einzelnes langes Segment nur bis zum verbleibenden Budget einbetten.
+            ende = min(s["end"], s["start"] + rest)
+            stueck = samples[int(s["start"] * 16000):int(ende * 16000)]
             if len(stueck) < 16000 * 0.5:          # unter einer halben Sekunde ist der Abdruck unbrauchbar
                 continue
             stream = extractor.create_stream()
             stream.accept_waveform(sample_rate=16000, waveform=stueck)
             stream.input_finished()
             vektoren.append(np.array(extractor.compute(stream), dtype=np.float32))
-            genutzt += s["end"] - s["start"]
+            genutzt += len(stueck) / 16000
         if not vektoren:
             continue
         mittel = np.mean(vektoren, axis=0)
@@ -272,21 +269,6 @@ def verschmelze_aehnliche(profile: dict) -> dict:
     return {n: finde(n) for n in namen}
 
 
-def mittle(profile: dict, mitglieder: list[str]) -> dict:
-    """Mehrere Stimmabdrücke zu einem zusammenfassen, gewichtet nach genutzter Sprechzeit."""
-    vektoren = [np.array(profile[m]["vektor"], dtype=np.float32) for m in mitglieder]
-    gewichte = [max(profile[m].get("sekunden_genutzt", 1.0), 0.1) for m in mitglieder]
-    mittel = np.average(vektoren, axis=0, weights=gewichte)
-    mittel /= np.linalg.norm(mittel) or 1.0
-    return {
-        "vektor": [round(float(x), 6) for x in mittel],
-        "sekunden_gesamt": round(sum(profile[m].get("sekunden_gesamt", 0.0) for m in mitglieder), 1),
-        "sekunden_genutzt": round(sum(profile[m].get("sekunden_genutzt", 0.0) for m in mitglieder), 1),
-        "segmente": sum(profile[m].get("segmente", 0) for m in mitglieder),
-        "name": None,
-    }
-
-
 def sprecher_aufraeumen(profile: dict, dauer_je_sprecher: dict) -> dict:
     """Ähnliche Stimmen verschmelzen, übrige Stimmen getrennt zur Prüfung behalten."""
     if not dauer_je_sprecher:
@@ -295,19 +277,15 @@ def sprecher_aufraeumen(profile: dict, dauer_je_sprecher: dict) -> dict:
     for n in dauer_je_sprecher:
         erste.setdefault(n, n)
 
-    zwischen_profile, zwischen_dauer = {}, {}
+    zwischen_dauer = {}
     for alt, neu in erste.items():
         zwischen_dauer[neu] = zwischen_dauer.get(neu, 0.0) + dauer_je_sprecher.get(alt, 0.0)
-    for neu in zwischen_dauer:
-        mitglieder = [alt for alt, ziel in erste.items() if ziel == neu and profile.get(alt, {}).get("vektor")]
-        if mitglieder:
-            zwischen_profile[neu] = mittle(profile, mitglieder)
 
-    zweite = zusammenfassen(zwischen_profile, zwischen_dauer)
+    zweite = zusammenfassen(zwischen_dauer)
     return {alt: zweite[neu] for alt, neu in erste.items()}
 
 
-def zusammenfassen(profile: dict, dauer_je_sprecher: dict) -> dict:
+def zusammenfassen(dauer_je_sprecher: dict) -> dict:
     """Cluster nach Redezeit benennen; kurze oder unbekannte Stimmen nicht erzwingen."""
     if not dauer_je_sprecher:
         return {}
@@ -357,21 +335,22 @@ def verarbeite(name: str, endung: str, stufe: str, mit_sprechern: bool,
                groq_aktiv: bool = True, groq_max_sekunden: float | None = None,
                lokal: str = "warten") -> dict:
     """lokal: "warten" auf die GPU, "sofort" (sonst GpuBelegt) oder "nie" (immer GpuBelegt)."""
-    import mlx_whisper
-
-    WORK.mkdir(exist_ok=True)
-    quelle = WORK / f"{name}{endung}"
-    wav = WORK / f"{name}.16k.wav"
-    erzeugt = [quelle, wav]
+    WORK.mkdir(parents=True, exist_ok=True)
+    # Eigenes Verzeichnis je Aufnahme, damit kalibrieren.py oder ein zweiter Lauf keine
+    # Zwischendateien überschreiben; die GPU-Sperre bleibt im gemeinsamen WORK.
+    arbeit = Path(tempfile.mkdtemp(prefix=f"{name}.", dir=WORK))
+    quelle = arbeit / f"{name}{endung}"
+    wav = arbeit / f"{name}.16k.wav"
     try:
         holen(f"audio/{name}{endung}", quelle)
         samples = nach_wav(quelle, wav)
         audio_sekunden = len(samples) / 16000
 
         max_sek = groq_max_sekunden if groq_max_sekunden is not None else GROQ_MAX_AUDIO_SEKUNDEN
-        dateigroesse_mb = (quelle.stat().st_size / (1024 * 1024)) if quelle.exists() else 0.0
+        # Groq bekommt die WAV, also deren Größe prüfen und nicht die des Originals.
+        dateigroesse_mb = (wav.stat().st_size / (1024 * 1024)) if wav.exists() else 0.0
         ist_kurz = audio_sekunden <= max_sek and dateigroesse_mb <= GROQ_MAX_DATEIGROESSE_MB
-        nutze_groq = bool(groq_aktiv and GROQ_API_KEY and ist_kurz and (quelle.exists() or wav.exists()))
+        nutze_groq = bool(groq_aktiv and GROQ_API_KEY and ist_kurz and wav.exists())
 
         segmente = []
         genutztes_modell = MODELLE[stufe]
@@ -408,6 +387,7 @@ def verarbeite(name: str, endung: str, stufe: str, mit_sprechern: bool,
         if not erfolg_groq:
             if lokal == "nie":
                 raise GpuBelegt("lokale Transkription für diesen Lauf ausgeschöpft")
+            import mlx_whisper
             with gpu_sperre(lokal == "warten"):
                 start = time.time()
                 ergebnis = mlx_whisper.transcribe(str(wav), path_or_hf_repo=MODELLE[stufe],
@@ -489,13 +469,16 @@ def verarbeite(name: str, endung: str, stufe: str, mit_sprechern: bool,
             for segment in segmente:
                 segment["speaker_name"] = namen.get(segment.get("speaker"))
 
+        # Ungerundet summieren, erst am Ende runden: sonst summiert sich der Rundungsfehler.
         redeanteil = {}
         for s in sprecher_segmente:
-            redeanteil[s["speaker"]] = round(redeanteil.get(s["speaker"], 0.0) + s["end"] - s["start"], 1)
+            redeanteil[s["speaker"]] = redeanteil.get(s["speaker"], 0.0) + s["end"] - s["start"]
+        redeanteil = {sp: round(sek, 1) for sp, sek in redeanteil.items()}
 
         titel = None
         try:
-            titel = erstelle_titel(name, " ".join(s["text"] for s in segmente))
+            # Mit --ohne-groq bleibt auch der Transkripttext für den Titel lokal.
+            titel = erstelle_titel(name, " ".join(s["text"] for s in segmente), cloud=groq_aktiv)
         except Exception as exc:
             log(f"  Titel konnte nicht erzeugt werden: {exc}")
 
@@ -523,9 +506,8 @@ def verarbeite(name: str, endung: str, stufe: str, mit_sprechern: bool,
             "erstellt": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
 
-        json_pfad = WORK / f"{name}.{stufe}.json"
-        md_pfad = WORK / f"{name}.{stufe}.md"
-        erzeugt += [json_pfad, md_pfad]
+        json_pfad = arbeit / f"{name}.{stufe}.json"
+        md_pfad = arbeit / f"{name}.{stufe}.md"
         json_pfad.write_text(json.dumps({**summary, "segments": segmente,
                                          "sprecher_segmente": sprecher_segmente},
                                         ensure_ascii=False, indent=2), encoding="utf-8")
@@ -548,21 +530,20 @@ def verarbeite(name: str, endung: str, stufe: str, mit_sprechern: bool,
             zeilen.append(f"**[{zeit(s['start'])}]** {s['text']}")
         md_pfad.write_text("\n\n".join(kopf + zeilen) + "\n", encoding="utf-8")
 
-        hochladen(json_pfad, "transkripte")
         hochladen(md_pfad, "transkripte")
 
         if profile:
-            profil_pfad = WORK / f"{name}.stimmen.json"
-            erzeugt.append(profil_pfad)
+            profil_pfad = arbeit / f"{name}.stimmen.json"
             profil_pfad.write_text(json.dumps(
                 {"name": name, "modell": Path(EMBEDDING_URL).name, "erstellt": summary["erstellt"],
                  "sprecher": profile}, ensure_ascii=False, indent=2), encoding="utf-8")
             hochladen(profil_pfad, "stimmprofile")
 
+        # offene() erkennt fertige Aufnahmen an der JSON: deshalb erst ganz zum Schluss hochladen.
+        hochladen(json_pfad, "transkripte")
         return summary
     finally:
-        for p in erzeugt:
-            p.unlink(missing_ok=True)
+        shutil.rmtree(arbeit, ignore_errors=True)
 
 
 def offene(stufe: str) -> list[tuple[str, str]]:
@@ -624,6 +605,7 @@ def main() -> int:
             continue
 
         log(f"{len(liste_offen)} offen")
+        fertig_vorher = fertig
         # Erst alles über Groq, damit kurze Aufnahmen nie hinter einer stundenlangen
         # lokalen Transkription warten; lange Aufnahmen danach mit GPU.
         zurueckgestellt = []
@@ -650,9 +632,18 @@ def main() -> int:
                     lokal_fertig += 1
                 log(f"  fertig: {zeit(s['audio_sekunden'])} Audio in {zeit(s['rechen_sekunden_text'] + s['rechen_sekunden_sprecher'])}"
                     f" (Faktor {s['faktor']}), {s['sprecher_anzahl']} Sprecher, {s['woerter']} Wörter")
-        if args.nur or not args.loop:
+        if args.nur:
+            log(f"Ende, {fertig} Aufnahme(n)")
+            # Die ausdrücklich verlangte Aufnahme muss fertig geworden sein.
+            return 0 if fertig else 1
+        if not args.loop:
             log(f"Ende, {fertig} Aufnahme(n)")
             return 0
+        if fertig == fertig_vorher:
+            # Nichts kam voran (z.B. Limit erreicht oder nur Fehler): nicht sofort dieselben
+            # Aufnahmen erneut laden und umwandeln.
+            log("keine Aufnahme fertig geworden, warte vor dem nächsten Durchlauf")
+            time.sleep(300)
 
 
 if __name__ == "__main__":

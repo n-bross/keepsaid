@@ -1,6 +1,15 @@
 """Benchmark für mlx-whisper: Laufzeit, Real-Time-Factor, Wortfehlerrate, Speicher.
 
 Aufruf: .venv/bin/python bench.py [modell]
+
+testdata/ ist nicht eingecheckt (.gitignore) und muss vorher angelegt werden:
+    testdata/en.m4a        englische Sprachaufnahme
+    testdata/en_ref.txt    wörtliche Referenz-Abschrift von en.m4a
+    testdata/de.m4a        deutsche Sprachaufnahme
+    testdata/de_ref.txt    wörtliche Referenz-Abschrift von de.m4a
+    testdata/de_long.m4a   de.m4a fünfmal hintereinander, z.B.
+        ffmpeg -stream_loop 4 -i testdata/de.m4a -c copy testdata/de_long.m4a
+Die Referenzen müssen Wörter enthalten, sonst ist die Wortfehlerrate nicht definiert.
 """
 
 import json
@@ -49,7 +58,19 @@ def duration(path):
     return float(out.stdout)
 
 
+def referenzen():
+    """Referenzen vor dem Transkribieren prüfen: ohne Wörter ist die WER nicht definiert."""
+    refs = {}
+    for _, _, ref_file, reps in CASES:
+        ref = words((DATA / ref_file).read_text()) * reps
+        if not ref:
+            sys.exit(f"Referenz {DATA / ref_file} enthält keine Wörter.")
+        refs[ref_file, reps] = ref
+    return refs
+
+
 def main():
+    refs = referenzen()
     print(f"Modell: {MODEL}")
     # Warm-up: Modell laden, damit das nicht in die erste Messung fällt
     t = time.perf_counter()
@@ -59,7 +80,7 @@ def main():
     results = []
     for fname, lang, ref_file, reps in CASES:
         path = DATA / fname
-        ref = words((DATA / ref_file).read_text()) * reps
+        ref = refs[ref_file, reps]
         mx.reset_peak_memory()
         t = time.perf_counter()
         r = mlx_whisper.transcribe(str(path), path_or_hf_repo=MODEL, language=lang)

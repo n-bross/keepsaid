@@ -16,7 +16,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
+import wave
 from pathlib import Path
 
 from keepsaid_config import env, DEFAULT_SHARE
@@ -35,19 +37,7 @@ GROQ_MODELLE = {
 }
 
 WORK = Path(__file__).resolve().parent / "work"
-
-
-def lade_env() -> None:
-    env_pfad = Path(__file__).resolve().parent / ".env"
-    if env_pfad.exists():
-        for zeile in env_pfad.read_text(encoding="utf-8").splitlines():
-            zeile = zeile.strip()
-            if zeile and not zeile.startswith("#") and "=" in zeile:
-                k, v = zeile.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip("'\""))
-
-
-lade_env()
+# .env lädt bereits keepsaid_config beim Import.
 
 
 def curl(*args: str) -> None:
@@ -59,6 +49,42 @@ def zeit(sekunden: float) -> str:
     return f"{s // 3600:d}:{s // 60 % 60:02d}:{s % 60:02d}"
 
 
+def wav_dauer(pfad: Path) -> float:
+    with wave.open(str(pfad), "rb") as w:
+        return w.getnframes() / w.getframerate()
+
+
+def groq_transkribieren(audio: Path, stufe: str, groq_key: str):
+    """Liefert (segmente, modell, rechenzeit) oder None, wenn auf MLX zurückgefallen werden soll."""
+    groq_modell = GROQ_MODELLE.get(stufe, "whisper-large-v3-turbo")
+    try:
+        import groq
+    except ImportError:
+        print("Groq-Paket fehlt, wechsle zu mlx_whisper.", file=sys.stderr, flush=True)
+        return None
+    start = time.time()
+    try:
+        client = groq.Groq(api_key=groq_key)
+        with open(audio, "rb") as f:
+            res = client.audio.transcriptions.create(
+                file=f,
+                model=groq_modell,
+                response_format="verbose_json",
+                timestamp_granularities=["word", "segment"],
+                language="de",
+                temperature=0.0,
+            )
+    except (groq.APIError, OSError) as exc:
+        # Nur Fehlertyp und Status nach stderr: die letzte stdout-Zeile bleibt maschinenlesbar.
+        status = getattr(exc, "status_code", None)
+        print(f"Groq fehlgeschlagen ({type(exc).__name__}{f', HTTP {status}' if status else ''}), "
+              "wechsle zu mlx_whisper.", file=sys.stderr, flush=True)
+        return None
+    dauer = time.time() - start
+    groq_segmente = getattr(res, "segments", None) or []
+    return neue_segmente(groq_segmente, getattr(res, "words", None) or []), f"groq/{groq_modell}", dauer
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("name", help="Dateiname ohne Endung, wie in audio/")
@@ -68,47 +94,33 @@ def main() -> int:
     args = parser.parse_args()
 
     WORK.mkdir(exist_ok=True)
-    audio = WORK / f"{args.name}{args.endung}"
-    curl("-o", str(audio), f"{SHARE}/audio/{args.name}{args.endung}")
+    # Eigenes Arbeitsverzeichnis je Lauf, schon vor dem Download: Teil-Downloads, WAV und
+    # Transkripte werden bei jedem Fehler mit entfernt.
+    with tempfile.TemporaryDirectory(dir=WORK, prefix="transkribieren.") as tmp:
+        arbeit = Path(tmp)
+        quelle = arbeit / f"{args.name}{args.endung}"
+        curl("-o", str(quelle), f"{SHARE}/audio/{args.name}{args.endung}")
 
-    quelle = audio
-    audio = WORK / f"{args.name}.bereinigt.wav"
-    wav_bereinigen(quelle, audio)
+        audio = arbeit / f"{args.name}.bereinigt.wav"
+        wav_bereinigen(quelle, audio)
+        dauer_audio = wav_dauer(audio)
 
-    segmente = []
-    genutztes_modell = MODELLE[args.stufe]
-    dauer_rechnen = 0.0
+        segmente = []
+        genutztes_modell = MODELLE[args.stufe]
+        dauer_rechnen = 0.0
 
-    groq_key = os.environ.get("GROQ_API_KEY")
-    groq_max_sek = float(os.environ.get("GROQ_MAX_SEKUNDEN", "600"))
-    dateigroesse_mb = audio.stat().st_size / (1024 * 1024) if audio.exists() else 0.0
+        groq_key = os.environ.get("GROQ_API_KEY")
+        groq_max_sek = float(os.environ.get("GROQ_MAX_SEKUNDEN", "600"))
+        groq_max_mb = float(os.environ.get("GROQ_MAX_MB", "24"))
+        dateigroesse_mb = audio.stat().st_size / (1024 * 1024)
 
-    # Versuche Groq bei kleinen/kurzen Dateien (< 24 MB)
-    if groq_key and not args.ohne_groq and dateigroesse_mb <= 24.0:
-        groq_modell = GROQ_MODELLE.get(args.stufe, "whisper-large-v3-turbo")
-        try:
-            start = time.time()
-            import groq
-            client = groq.Groq(api_key=groq_key)
-            with open(audio, "rb") as f:
-                res = client.audio.transcriptions.create(
-                    file=f,
-                    model=groq_modell,
-                    response_format="verbose_json",
-                        timestamp_granularities=["word", "segment"],
-                    language="de",
-                    temperature=0.0,
-                )
-            dauer_rechnen = time.time() - start
-            groq_segmente = getattr(res, "segments", None) or []
-            segmente = neue_segmente(groq_segmente, getattr(res, "words", None) or [])
-            dauer_audio = segmente[-1]["end"] if segmente else 0.0
-            # Wenn Datei unerwartet doch zu lang war für Groq-Konvention, war sie trotzdem erfolgreich transkribiert
-            genutztes_modell = f"groq/{groq_modell}"
-        except Exception:
-            segmente = []
+        # Groq nur, wenn Dauer- und Größenlimit beide passen.
+        ergebnis = None
+        if groq_key and not args.ohne_groq and dateigroesse_mb <= groq_max_mb and dauer_audio <= groq_max_sek:
+            ergebnis = groq_transkribieren(audio, args.stufe, groq_key)
+        if ergebnis:
+            segmente, genutztes_modell, dauer_rechnen = ergebnis
 
-    try:
         if not segmente:
             import mlx_whisper
             start = time.time()
@@ -123,38 +135,29 @@ def main() -> int:
             dauer_rechnen = time.time() - start
             segmente = neue_segmente(result["segments"])
             genutztes_modell = MODELLE[args.stufe]
-    finally:
-        audio.unlink(missing_ok=True)
-        quelle.unlink(missing_ok=True)
 
-    dauer_audio = segmente[-1]["end"] if segmente else 0.0
+        summary = {
+            "name": args.name,
+            "stufe": args.stufe,
+            "modell": genutztes_modell,
+            "rauschfilter": RAUSCHFILTER_VERSION,
+            "audio_sekunden": round(dauer_audio, 1),
+            "rechen_sekunden": round(dauer_rechnen, 1),
+            "faktor": round(dauer_rechnen / dauer_audio, 3) if dauer_audio else None,
+            "segmente": len(segmente),
+            "woerter": sum(len(s["text"].split()) for s in segmente),
+            "erstellt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
 
-    summary = {
-        "name": args.name,
-        "stufe": args.stufe,
-        "modell": genutztes_modell,
-        "rauschfilter": RAUSCHFILTER_VERSION,
-        "audio_sekunden": round(dauer_audio, 1),
-        "rechen_sekunden": round(dauer_rechnen, 1),
-        "faktor": round(dauer_rechnen / dauer_audio, 3) if dauer_audio else None,
-        "segmente": len(segmente),
-        "woerter": sum(len(s["text"].split()) for s in segmente),
-        "erstellt": time.strftime("%Y-%m-%dT%H:%M:%S"),
-    }
+        json_pfad = arbeit / f"{args.name}.{args.stufe}.json"
+        md_pfad = arbeit / f"{args.name}.{args.stufe}.md"
+        json_pfad.write_text(json.dumps({**summary, "segments": segmente}, ensure_ascii=False, indent=2), encoding="utf-8")
+        zeilen = [f"# {args.name}", "", f"_Stufe: {args.stufe} · Modell: {genutztes_modell} · {summary['erstellt']}_", ""]
+        zeilen += [f"**[{zeit(s['start'])}]** {s['text']}" for s in segmente]
+        md_pfad.write_text("\n\n".join(zeilen) + "\n", encoding="utf-8")
 
-    json_pfad = WORK / f"{args.name}.{args.stufe}.json"
-    md_pfad = WORK / f"{args.name}.{args.stufe}.md"
-    json_pfad.write_text(json.dumps({**summary, "segments": segmente}, ensure_ascii=False, indent=2), encoding="utf-8")
-    zeilen = [f"# {args.name}", "", f"_Stufe: {args.stufe} · Modell: {genutztes_modell} · {summary['erstellt']}_", ""]
-    zeilen += [f"**[{zeit(s['start'])}]** {s['text']}" for s in segmente]
-    md_pfad.write_text("\n\n".join(zeilen) + "\n", encoding="utf-8")
-
-    try:
         for pfad in (json_pfad, md_pfad):
             curl("-T", str(pfad), f"{SHARE}/transkripte/{pfad.name}?replace", "-o", "/dev/null")
-    finally:
-        json_pfad.unlink(missing_ok=True)
-        md_pfad.unlink(missing_ok=True)
 
     print(json.dumps(summary, ensure_ascii=False))
     return 0

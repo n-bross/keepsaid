@@ -1,6 +1,5 @@
 """Zeitgetreue Sprachentrauschung mit FFmpeg/RNNoise (keine Stille entfernen)."""
 import hashlib
-import os
 import shutil
 import subprocess
 from functools import lru_cache
@@ -21,8 +20,14 @@ def ffmpeg():
 def filterkette():
     if hashlib.sha256(MODELL.read_bytes()).hexdigest() != SHA256:
         raise ValueError('Das Rauschfilter-Modell fehlt oder ist beschädigt.')
-    path = str(MODELL).replace('\\', '\\\\').replace(':', '\\:').replace("'", "'\\''")
-    return f"aformat=channel_layouts=mono,aresample=48000,highpass=f=70,arnndn=m='{path}':mix=0.85"
+    # Zwei Ebenen (FFmpeg-Doku "Notes on filtergraph escaping"): erst für den
+    # Optionsparser von arnndn, dann das Ergebnis für den Filtergraph-Parser.
+    path = escape(escape(str(MODELL), "\\':"), "\\'[],;")
+    return f"aformat=channel_layouts=mono,aresample=48000,highpass=f=70,arnndn=m={path}:mix=0.85"
+
+
+def escape(text, zeichen):
+    return ''.join('\\' + c if c in zeichen else c for c in text)
 
 
 def wav_bereinigen(quelle, ziel, ab=None, dauer=None):
