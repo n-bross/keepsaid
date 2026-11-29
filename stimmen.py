@@ -2,9 +2,14 @@
 import json
 import math
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 BASIS = Path(__file__).resolve().parent
+
+
+class Konflikt(ValueError):
+    """Gespeicherter Stand passt nicht mehr zur bearbeiteten Fassung (HTTP 409)."""
 
 
 def normalisiert(vektor):
@@ -42,17 +47,25 @@ class Stimmen:
                 aufnahme TEXT, sprecher TEXT, modell TEXT,
                 PRIMARY KEY (aufnahme,sprecher,modell))''')
 
+    @contextmanager
     def db(self):
+        """Transaktion wie `with sqlite3.connect()`, schließt die Verbindung danach aber sicher."""
         db = sqlite3.connect(self.pfad, timeout=15)
-        db.row_factory = sqlite3.Row
-        return db
+        try:
+            db.row_factory = sqlite3.Row
+            with db:
+                yield db
+        finally:
+            db.close()
 
     def bestaetigen(self, aufnahme, sprecher, modell, name, vektor):
-        name = name.strip()
+        name = name.strip() if isinstance(name, str) else ''
         if not name or len(name) > 120:
             raise ValueError('Bitte einen Namen mit 1–120 Zeichen eingeben.')
         v = normalisiert(vektor)
         with self.db() as db:
+            # Schreibsperre vor der Prüfung, sonst kann `aufteilen` dazwischen committen.
+            db.execute('BEGIN IMMEDIATE')
             if db.execute('SELECT 1 FROM lernsperren WHERE aufnahme=? AND sprecher=? AND modell=?', (aufnahme,sprecher,modell)).fetchone():
                 raise ValueError('Aufgeteilte Stimmen können nur manuell benannt werden.')
             db.execute('''INSERT INTO beispiele (aufnahme,sprecher,modell,name,vektor)
@@ -147,8 +160,8 @@ class Stimmen:
                 alt = db.execute('SELECT original,text FROM textkorrekturen WHERE aufnahme=? AND transkript=? AND segment=?',
                                  (aufnahme, transkript, segment)).fetchone()
                 aktuell = alt['text'] if alt and alt['original'] == original else original
-                if aktuell != erwartet[segment]:
-                    raise ValueError('Text wurde inzwischen geändert. Bitte die Aufnahme neu öffnen.')
+                if aktuell != erwartet.get(segment):
+                    raise Konflikt('Text wurde inzwischen geändert. Bitte die Aufnahme neu öffnen.')
                 if text == original:
                     db.execute('DELETE FROM textkorrekturen WHERE aufnahme=? AND transkript=? AND segment=?',
                                (aufnahme, transkript, segment))

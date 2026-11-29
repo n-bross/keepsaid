@@ -65,6 +65,16 @@ class MossTest(unittest.TestCase):
             self.store.speichern({**self.job('groq'),'status':'bereit','ergebnis':data},self.audio)
         self.assertEqual(self.store.lesen('a',self.audio)['groq']['status'],'bereit')
 
+    def test_segment_times_are_stored_as_numbers(self):
+        data={'rezept':REZEPT,'anbieter':'groq','duration':300,
+              'segments':[{'text':'Hallo','start':'1','end':'2.5'}],'words':[]}
+        self.store.speichern({**self.job('groq'),'status':'bereit','ergebnis':data},self.audio)
+        segment=self.store.lesen('a',self.audio)['groq']['daten']['segments'][0]
+        self.assertEqual((segment['start'],segment['end']),(1.0,2.5))
+        for bad in [{'text':'x','start':'abc','end':2},{'text':'x','start':None,'end':2},'kein dict']:
+            with self.subTest(bad=bad),self.assertRaises((ValueError,TypeError)):
+                self.store.speichern({**self.job('groq'),'status':'bereit','ergebnis':{**data,'segments':[bad]}},self.audio)
+
     def test_backoff_does_not_block_macbook(self):
         for ext in ('.flac','.mp3'):(self.store.audio/(self.store.basis(self.audio)+ext)).touch()
         self.store.speichern({**self.job('filter'),'status':'bereit'},self.audio)

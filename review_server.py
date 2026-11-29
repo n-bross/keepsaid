@@ -25,7 +25,7 @@ from transkript_bloecke import bloecke, text_verteilen
 from wortzeiten import Wortzeiten, zuordnen, gueltige_woerter
 from zusammenfassung import Zusammenfassungen
 from lesefassung import Lesefassungen, quelle as lesequelle
-from stimmen import Stimmen
+from stimmen import Stimmen, Konflikt
 from titel import Titel, brauchbarer_titel, lade_env
 from aufteilung import original_bereiche, signatur, anwenden, text_bereiche, zeitwert, mit_unbekannten_bereichen
 
@@ -65,6 +65,9 @@ class Anwendung:
         self.quelle, self.stimmen = quelle, stimmen
         self.token = secrets.token_urlsafe(32)
         self.lock = threading.Lock()
+        # Koordiniert das Aktivieren neuer Fassungen mit Textkorrekturen: Eine Korrektur
+        # wird gegen genau die Fassung geprüft und gespeichert, die beim Prüfen aktiv war.
+        self.text_lock = threading.RLock()
         self.clip_lock = threading.Semaphore(2)
         self.index = None
         self.text_undo = {}
@@ -85,7 +88,8 @@ class Anwendung:
                 audio = self.quelle.liste('audio')
                 texte = set(self.quelle.liste('transkripte'))
                 audios = {Path(f).stem: f for f in audio if Path(f).suffix.lower() in ENDUNGEN}
-                self.index = {}
+                # Erst lokal aufbauen; ein fehlgeschlagener Neuaufbau lässt den alten Index gelten.
+                index = {}
                 metadaten = set(audio)
                 titel_cache = self.titel.alle()
                 for f in sorted(profile, reverse=True):
@@ -95,7 +99,7 @@ class Anwendung:
                     text = next((f'{name}.{s}.json' for s in ['gruendlich', 'schnell']
                                  if f'{name}.{s}.json' in texte), None)
                     if text and name in audios:
-                        self.index[name] = {'name': name, 'audio': audios[name], 'transkript': text}
+                        index[name] = {'name': name, 'audio': audios[name], 'transkript': text}
                 def beschriften(eintrag):
                     name = eintrag['name']
                     daten = {}
@@ -133,7 +137,8 @@ class Anwendung:
                             dauer = None
                     eintrag.update(titel=titel or 'Noch kein KI-Titel', aufgenommen=daten.get('recorded_at'), dauer=dauer)
                 with ThreadPoolExecutor(max_workers=8) as pool:
-                    list(pool.map(beschriften, self.index.values()))
+                    list(pool.map(beschriften, index.values()))
+                self.index = index
             # Neue Titel aus dem Worker/Import werden ohne erneuten Share-Abruf sichtbar.
             cache = self.titel.alle()
             for eintrag in self.index.values():
@@ -175,6 +180,15 @@ class Anwendung:
         self.neu.starten()
         return self.neu.statistik()
 
+    def aktiver_text(self, name, datei, text, korrekturen):
+        """Aktive Neutranskription bzw. MossFormer-Fassung, gleich für detail() und dashboard()."""
+        with self.text_lock:
+            aktiv = self.neu.aktive_segmente(name, datei, text.get('segments', []), korrekturen)
+            moss_runs = self.moss.lesen(name, datei)
+            moss_aktiv = self.moss.aktive_fassung(name, datei, korrekturen, moss_runs)
+        text = {**text, 'segments': moss_aktiv['segments'] if moss_aktiv else aktiv}
+        return text, moss_runs, moss_aktiv
+
     def detail(self, name):
         eintrag = next((x for x in self.aufnahmen() if x['name'] == name), None)
         if not eintrag:
@@ -195,13 +209,9 @@ class Anwendung:
         moss_aktiv = None
         if self.quelle.lokal:
             datei = self.audio_pfad(name)
-            aktiv = self.neu.aktive_segmente(name,datei,text.get('segments',[]),korrekturen)
-            text = {**text,'segments':aktiv}
+            text, moss_runs, moss_aktiv = self.aktiver_text(name, datei, text, korrekturen)
             neu_info = self.neu.lesen(name,datei)
-            moss_runs = self.moss.lesen(name,datei)
-            moss_aktiv = self.moss.aktive_fassung(name,datei,korrekturen,moss_runs)
             if moss_aktiv:
-                text = {**text,'segments':moss_aktiv['segments']}
                 neu_info = {'status':'bereit','daten':moss_aktiv,'geschuetzt':False}
             bereiche = anwenden(mit_unbekannten_bereichen(original, text), korrekturen_zeit)
         segmente_text = []
@@ -236,6 +246,11 @@ class Anwendung:
         if wortquelle:
             wortstatus = {'status': 'bereit', 'woerter': len(wortquelle)}
         zuordnung = zuordnen(segmente_text, wortquelle) if wortquelle else [[] for _ in segmente_text]
+        # Sprechergrenzen korrigierter Abschnitte kommen aus dem Originaltext (siehe bloecke()).
+        korrigiert = [s for s in segmente_text if s['korrigiert']]
+        original_woerter = dict(zip([s['id'] for s in korrigiert], zuordnen(
+            [{'text': s['original'], 'start': s.get('start'), 'end': s.get('end')} for s in korrigiert],
+            wortquelle))) if wortquelle and korrigiert else {}
         for segment, woerter in zip(segmente_text, zuordnung):
             segment['words'] = woerter
             segment['wortanzahl'] = len(segment['text'].split())
@@ -266,19 +281,20 @@ class Anwendung:
         if not isinstance(dauer, (int, float)) or not math.isfinite(dauer) or dauer <= 0:
             dauer = max([s['end'] for s in bereiche] + [s['end'] for s in segmente_text] + [0])
         return {'name': name, 'titel': eintrag['titel'], 'aufgenommen': eintrag['aufgenommen'],
+                'transkript_datei': eintrag['transkript'],
                 'modell': modell, 'sprecher': sprecher, 'namen': self.stimmen.namen(),
                 'audio': audio_info, 'audio_bereinigt': audio_clean,
                 'moss': {p:{k:v for k,v in state.items() if k!='daten'} for p,state in moss_runs.items()},
                 'transkript_anbieter': (moss_aktiv or {}).get('anbieter'),
                 'neutranskript': {**{k:v for k,v in neu_info.items() if k!='daten'},
                     'vergleich': '\n'.join(s['text'] for s in (neu_info.get('daten') or {}).get('segments',[])) if neu_info.get('geschuetzt') else None},
-                'transkript': segmente_text, 'bloecke': bloecke(segmente_text, bereiche, reviews, dauer), 'bereiche': bereiche, 'dauer': dauer, 'wortzeiten': wortstatus,
+                'transkript': segmente_text, 'bloecke': bloecke(segmente_text, bereiche, reviews, dauer, original_woerter), 'bereiche': bereiche, 'dauer': dauer, 'wortzeiten': wortstatus,
                 'aufteilungen': korrekturen_zeit, 'aufteilung_basis': basis,
                 'aufteilung_version': [k['id'] for k in alle_aufteilungen],
                 'aufteilung_veraltet': len(alle_aufteilungen)-len(korrekturen_zeit)}
 
-    def audio_pfad(self, name):
-        eintrag = next((r for r in self.aufnahmen() if r['name'] == name), None)
+    def audio_pfad(self, name, eintrag=None):
+        eintrag = eintrag or next((r for r in self.aufnahmen() if r['name'] == name), None)
         if not eintrag:
             raise ValueError('Aufnahme nicht gefunden.')
         pfad = self.quelle.lokal / 'audio' / eintrag['audio'] if self.quelle.lokal else BASIS / 'work' / eintrag['audio']
@@ -306,6 +322,10 @@ class Anwendung:
                 basis = signatur(original)
                 korrekturen = [k for k in self.stimmen.aufteilungen(name, eintrag['transkript'], profil['modell'])
                                if k['basis'] == basis]
+                if self.quelle.lokal:
+                    # Dieselben aktiven Segmente wie detail(), sonst stimmen Zähler und Sprung nicht.
+                    text = self.aktiver_text(name, self.audio_pfad(name, eintrag), text,
+                                             self.stimmen.textkorrekturen(name, eintrag['transkript']))[0]
                 bereiche = anwenden(mit_unbekannten_bereichen(original, text), korrekturen)
                 namen = self.stimmen.reviews(name, profil['modell'])
                 ids = {b['speaker'] for b in bereiche}
@@ -332,7 +352,7 @@ class Anwendung:
     def aufteilen(self, data):
         name = data['aufnahme']
         d = self.detail(name)
-        args = (name, self.index[name]['transkript'], d['modell'], d['aufteilung_basis'], data.get('version'))
+        args = (name, d['transkript_datei'], d['modell'], d['aufteilung_basis'], data.get('version'))
         if data.get('aktion') == 'zurueck':
             self.stimmen.aufteilen(*args, zurueck=True)
         else:
@@ -418,10 +438,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(daten, bytes):
             daten = json.dumps(daten, ensure_ascii=False, separators=(',', ':')).encode()
         komprimiert = False
-        akzeptiert = self.headers.get('Accept-Encoding', '')
-        gzip_erlaubt = any(part.strip().split(';')[0].lower() == 'gzip' and
-                          not re.search(r';\s*q=0(?:\.0*)?\s*$', part)
-                          for part in akzeptiert.split(','))
+        gzip_erlaubt = self.gzip_erlaubt(self.headers.get('Accept-Encoding', ''))
         if len(daten) >= 1024 and (typ.startswith('application/json') or typ.startswith('text/')) and gzip_erlaubt:
             gepackt = gzip.compress(daten, compresslevel=3, mtime=0)
             if len(gepackt) < len(daten):
@@ -436,6 +453,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.end_headers()
         self.wfile.write(daten)
+
+    @staticmethod
+    def gzip_erlaubt(akzeptiert):
+        for part in akzeptiert.split(','):
+            coding, *parameter = [x.strip() for x in part.split(';')]
+            if coding.lower() != 'gzip':
+                continue
+            gewicht = 1.0
+            for param in parameter:
+                schluessel, _, wert = param.partition('=')
+                if schluessel.strip().lower() == 'q':
+                    try:
+                        gewicht = float(wert.strip())
+                    except ValueError:
+                        gewicht = 0.0
+            if gewicht > 0:
+                return True
+        return False
 
     def route(self):
         url = urllib.parse.urlsplit(self.path)
@@ -587,7 +622,9 @@ class Handler(BaseHTTPRequestHandler):
         pfad, _ = self.route()
         if pfad not in {'/api/lesefassung', '/api/moss', '/api/review', '/api/neutranskription', '/api/neu-lokal', '/api/text-zurueck', '/api/textblock', '/api/text', '/api/aufteilung', '/api/zusammenfassung', '/api/wortzeiten'}:
             return self.antwort(404, {'error': 'Nicht gefunden.'})
-        if not secrets.compare_digest(self.headers.get('X-Review-Token', ''), self.app.token):
+        token = self.headers.get('X-Review-Token', '')
+        # compare_digest wirft bei Nicht-ASCII-Strings TypeError statt False.
+        if not token.isascii() or not secrets.compare_digest(token, self.app.token):
             return self.antwort(403, {'error': 'Bitte die Seite neu laden.'})
         try:
             laenge = int(self.headers.get('Content-Length', 0))
@@ -622,22 +659,25 @@ class Handler(BaseHTTPRequestHandler):
                     undo = self.app.text_undo.get(data['token'])
                 if not undo or undo['name'] != data['aufnahme']:
                     raise ValueError('Diese Rücknahme ist nicht mehr verfügbar.')
-                self.app.stimmen.texte_speichern(undo['name'], undo['transkript'], undo['texte'], undo['erwartet'])
+                with self.app.text_lock:
+                    self.app.stimmen.texte_speichern(undo['name'], undo['transkript'], undo['texte'], undo['erwartet'])
                 with self.app.lock:
                     self.app.text_undo.pop(data['token'], None)
                 return self.antwort(200, self.app.detail(undo['name']))
             if pfad == '/api/textblock':
                 name = data['aufnahme']
-                d = self.app.detail(name)
-                block = next((b for b in d['bloecke'] if b['id'] == data['block']), None)
-                if not block or data.get('version') != block['version'] or data.get('vorher') != block['text']:
-                    return self.antwort(409, {'error': 'Text oder Sprecher wurde inzwischen geändert. Bitte die Aufnahme neu öffnen.'})
-                texte = text_verteilen(block, data['text'], d['transkript'])
-                self.app.stimmen.texte_speichern(name, self.app.index[name]['transkript'], texte,
-                    {i:s['text'] for i,s in enumerate(d['transkript'])})
+                # Prüfen und Speichern gegen denselben Snapshot (Fassung und Transkriptdatei).
+                with self.app.text_lock:
+                    d = self.app.detail(name)
+                    block = next((b for b in d['bloecke'] if b['id'] == data['block']), None)
+                    if not block or data.get('version') != block['version'] or data.get('vorher') != block['text']:
+                        return self.antwort(409, {'error': 'Text oder Sprecher wurde inzwischen geändert. Bitte die Aufnahme neu öffnen.'})
+                    texte = text_verteilen(block, data['text'], d['transkript'])
+                    self.app.stimmen.texte_speichern(name, d['transkript_datei'], texte,
+                        {i:s['text'] for i,s in enumerate(d['transkript'])})
                 token = secrets.token_urlsafe(24)
                 with self.app.lock:
-                    self.app.text_undo[token] = {'name': name, 'transkript': self.app.index[name]['transkript'],
+                    self.app.text_undo[token] = {'name': name, 'transkript': d['transkript_datei'],
                         'texte': [(i, original, d['transkript'][i]['text']) for i,original,text in texte],
                         'erwartet': {i:text for i,original,text in texte}}
                     while len(self.app.text_undo) > 100:
@@ -647,15 +687,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.antwort(200, result)
             if pfad == '/api/text':
                 name = data['aufnahme']
-                d = self.app.detail(name)
-                segment = data['segment']
-                if type(segment) is not int or not 0 <= segment < len(d['transkript']):
-                    raise ValueError('Textabschnitt nicht gefunden.')
-                s = d['transkript'][segment]
-                if data.get('vorher') != s['text']:
-                    return self.antwort(409, {'error': 'Dieser Text wurde inzwischen geändert. Bitte die Aufnahme neu öffnen.'})
-                self.app.stimmen.text_speichern(name, self.app.index[name]['transkript'],
-                    segment, s['original'], data['text'])
+                text = data['text']
+                if not isinstance(text, str) or len(text) > 20000:
+                    raise ValueError('Text darf höchstens 20.000 Zeichen enthalten.')
+                with self.app.text_lock:
+                    d = self.app.detail(name)
+                    segment = data['segment']
+                    if type(segment) is not int or not 0 <= segment < len(d['transkript']):
+                        raise ValueError('Textabschnitt nicht gefunden.')
+                    # `vorher` wird in derselben Schreibtransaktion geprüft (Konflikt -> 409).
+                    self.app.stimmen.texte_speichern(name, d['transkript_datei'],
+                        [(segment, d['transkript'][segment]['original'], text)], {segment: data.get('vorher')})
                 return self.antwort(200, self.app.detail(name))
             name, speaker = data['aufnahme'], data['sprecher']
             # Niemals vom Browser angelieferte Vektoren als Referenzen übernehmen.
@@ -680,6 +722,8 @@ class Handler(BaseHTTPRequestHandler):
                 p = self.app.quelle.json('stimmprofile', name + '.stimmen.json')
                 self.app.stimmen.bestaetigen(name, speaker, d['modell'], data['name'], p['sprecher'][speaker]['vektor'])
             self.antwort(200, self.app.detail(name))
+        except Konflikt as e:
+            self.antwort(409, {'error': str(e)})
         except (ValueError, KeyError, TypeError) as e:
             self.antwort(400, {'error': str(e)})
         except Exception as e:

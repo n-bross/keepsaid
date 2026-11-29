@@ -44,3 +44,39 @@ class BloeckeTest(unittest.TestCase):
         bs=bloecke(segs,[{'start':0,'end':60,'speaker':'s1'}],{'s1':'Nico'},60)
         self.assertEqual(len(bs),1)
         self.assertEqual(bs[0]['playback_start'],50)
+
+
+class SprechergrenzenTest(unittest.TestCase):
+    def test_korrektur_verschiebt_keine_sprechergrenze(self):
+        text='Hallo dort Guten Morgen'
+        words=[{'word':w,'start':t,'end':t+.5,'char_start':a,'char_end':a+len(w)}
+               for w,t,a in [('Hallo',1,0),('dort',2,6),('Guten',6,11),('Morgen',7,17)]]
+        areas=[{'start':0,'end':5,'speaker':'A'},{'start':5,'end':10,'speaker':'B'}]
+        bs=bloecke([segment(0,text,words)],areas,{},10)
+        self.assertEqual([b['text'] for b in bs],['Hallo dort','Guten Morgen'])
+        [(_,_,neu)]=text_verteilen(bs[0],'Servus zusammen',[segment(0,text,words)])
+        self.assertEqual(neu,'Servus zusammen Guten Morgen')
+        # Nach der Korrektur passen nur noch die Anker von B.
+        korrigiert={**segment(0,neu,[{**w,'char_start':w['char_start']+5,'char_end':w['char_end']+5} for w in words[2:]]),
+                    'original':text,'korrigiert':True}
+        bs=bloecke([korrigiert],areas,{},10,{0:words})
+        self.assertEqual([(b['text'],b['speaker_ids']) for b in bs],[('Servus zusammen',['A']),('Guten Morgen',['B'])])
+        # Ganz gelöschter Text von A: B behält seinen Abschnitt.
+        leer={**segment(0,'Guten Morgen',[{**w,'char_start':w['char_start']-11,'char_end':w['char_end']-11} for w in words[2:]]),
+              'original':text,'korrigiert':True}
+        self.assertEqual([b['speaker_ids'] for b in bloecke([leer],areas,{},10,{0:words})],[['B']])
+
+    def test_grosser_mehrteiliger_block_bleibt_schnell_und_korrekt(self):
+        import time
+        segs=[segment(0,' '.join(['ja']*15000),[],0,2),segment(1,' '.join(['ja']*15000),[],2,4)]
+        bs=bloecke(segs,[{'start':0,'end':4,'speaker':'s1'}],{'s1':'Nico'},4)
+        self.assertEqual(len(bs[0]['parts']),2)
+        start=time.monotonic()
+        edits=text_verteilen(bs[0],'nein '+bs[0]['text']+' doch',segs)
+        self.assertLess(time.monotonic()-start,2)
+        self.assertEqual(' '.join(e[2] for e in edits),'nein '+bs[0]['text']+' doch')
+
+    def test_einteiliger_block_ohne_diff(self):
+        s=segment(0,'  Vorher Text ',[])
+        bs=bloecke([s],[],{},10)
+        self.assertEqual(text_verteilen(bs[0],'\nNeu\nText  ',[s]),[(0,'  Vorher Text ','  Neu\nText ')])

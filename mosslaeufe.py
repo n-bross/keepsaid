@@ -5,6 +5,7 @@ import math
 import sqlite3
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from wortzeiten import Wortzeiten, gueltige_woerter
@@ -25,10 +26,16 @@ class MossLaeufe:
                 PRIMARY KEY(name,basis,anbieter))''')
             db.execute('CREATE TABLE IF NOT EXISTS aktiv (name TEXT PRIMARY KEY, basis TEXT, daten TEXT)')
 
+    @contextmanager
     def db(self):
+        """Transaktion wie `with sqlite3.connect()`, schließt die Verbindung danach aber sicher."""
         db = sqlite3.connect(self.pfad, timeout=30)
-        db.row_factory = sqlite3.Row
-        return db
+        try:
+            db.row_factory = sqlite3.Row
+            with db:
+                yield db
+        finally:
+            db.close()
 
     @staticmethod
     def basis(datei):
@@ -124,10 +131,15 @@ class MossLaeufe:
                 soll=(self.dateidauer(datei) or row['dauer']) if row else 0
                 if not row or not math.isfinite(dauer) or dauer<=0 or abs(dauer-soll)>max(2,soll*.005):
                     raise ValueError('Audiodauer passt nicht zum Auftrag.')
+                segmente=[]
                 for s in result['segments']:
-                    if not isinstance(s.get('text'),str) or not 0<=float(s['start'])<float(s['end'])<=dauer+.05:
+                    # Geprüfte Zahlen speichern, nicht die Originale: Strings wie "1.5" würden
+                    # später beim Vergleich mit Sprecherzeiten in detail() scheitern.
+                    start,ende=(float(s['start']),float(s['end'])) if isinstance(s,dict) else (0,0)
+                    if not isinstance(s,dict) or not isinstance(s.get('text'),str) or not 0<=start<ende<=dauer+.05:
                         raise ValueError('Ungültiges Transkriptsegment.')
-                result={**result,'words':gueltige_woerter(result.get('words') or [],dauer)}
+                    segmente.append({**s,'start':start,'end':ende})
+                result={**result,'segments':segmente,'words':gueltige_woerter(result.get('words') or [],dauer)}
         with self.db() as db:
             changed=db.execute('''UPDATE runs SET status=?,fortschritt=?,daten=COALESCE(?,daten),fehler=?,retry=?
                 WHERE name=? AND basis=? AND anbieter=?''', (state,100 if state=='bereit' else

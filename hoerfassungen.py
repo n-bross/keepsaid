@@ -1,6 +1,7 @@
 """Kleine, direkt suchbare MP3-Hörfassungen; Quelldateien bleiben unverändert."""
 import hashlib
 import itertools
+import logging
 import queue
 import subprocess
 import threading
@@ -8,6 +9,8 @@ from pathlib import Path
 
 from rauschfilter import ffmpeg, filterkette, VERSION
 from mosslaeufe import MossLaeufe
+
+log = logging.getLogger(__name__)
 
 
 class Hoerfassungen:
@@ -36,6 +39,9 @@ class Hoerfassungen:
         if ziel.is_file():
             return {'status': 'bereit'}
         with self.lock:
+            # Der Worker kann die Datei zwischen erster Prüfung und Lock veröffentlicht haben.
+            if ziel.is_file():
+                return {'status': 'bereit'}
             alt = self.jobs.get(str(ziel), {})
             if alt.get('status') == 'laeuft':
                 return {'status': 'laeuft'}
@@ -76,9 +82,19 @@ class Hoerfassungen:
                 temp.replace(ziel)
                 with self.lock:
                     self.jobs[ziel] = {'status': 'bereit'}
-            except Exception:
+            except Exception as exc:
+                stderr = getattr(exc, 'stderr', None)
+                if isinstance(stderr, bytes):
+                    stderr = stderr.decode(errors='replace')
+                log.error('Hörfassung %s aus %s fehlgeschlagen: %r%s', ziel, quelle, exc,
+                          f'\nffmpeg: {stderr.strip()[-2000:]}' if stderr else '')
                 with self.lock:
                     self.jobs[ziel] = {'status': 'fehler', 'error': 'Hörfassung konnte nicht erstellt werden. Bitte erneut versuchen.'}
             finally:
-                temp.unlink(missing_ok=True)
-                self.queue.task_done()
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError as exc:
+                    # Aufräumfehler dürfen den einzigen Worker nicht beenden.
+                    log.error('Teildatei %s konnte nicht gelöscht werden: %r', temp, exc)
+                finally:
+                    self.queue.task_done()

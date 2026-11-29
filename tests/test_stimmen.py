@@ -258,3 +258,30 @@ class StimmenTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BestaetigungSperreTest(unittest.TestCase):
+    def test_lernsperre_waehrend_bestaetigung_wird_beachtet(self):
+        import sqlite3
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Stimmen(Path(tmp)/'s.sqlite3', Path(tmp)/'leer.json')
+            andere = sqlite3.connect(s.pfad, isolation_level=None)
+            andere.execute('BEGIN IMMEDIATE')
+            andere.execute("INSERT INTO lernsperren VALUES ('a','s','m')")
+            ergebnis = []
+            def bestaetigen():
+                try:
+                    s.bestaetigen('a', 's', 'm', 'Anna', [1, 0])
+                    ergebnis.append('gelernt')
+                except ValueError as e:
+                    ergebnis.append(str(e))
+            t = threading.Thread(target=bestaetigen)
+            t.start()
+            time.sleep(.3)
+            andere.execute('COMMIT')
+            andere.close()
+            t.join(10)
+            self.assertEqual(len(ergebnis), 1)
+            self.assertIn('manuell', ergebnis[0])
+            self.assertEqual(s.reviews('a', 'm'), {})
