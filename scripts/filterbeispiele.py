@@ -54,31 +54,19 @@ def main():
             ff(inputs, path, '-af', ','.join(filters), '-ac', '1', '-ar', '48000', '-b:a', '64k')
             rows.append(f'<label class="variant"><span>{html.escape(label)}</span><audio controls preload="none" data-variant="{key}" src="{path.name}"></audio></label>')
         cards.append(f'<section><h2>Hörprobe {ident}</h2><p>{html.escape(title)} · 25 Sekunden</p>{"".join(rows)}</section>')
-    page = '''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Soundcore · Filtervergleich</title><style>
-    body{margin:0;font-family:var(--font-sans,system-ui);color:var(--foreground,#292738)}
-    h1{font-size:23px;margin:0 0 10px}h2{font-size:17px;margin:0}p{color:var(--muted-foreground,#77717e);font-size:14px;line-height:1.6;margin:6px 0 16px}
-    section{border:1px solid var(--border,#ddd);border-radius:12px;padding:18px;margin:18px 0;background:var(--card,#faf9fc)}
-    .variant{display:grid;grid-template-columns:210px minmax(0,1fr);align-items:center;gap:12px;padding:9px 0;font-size:13px}audio{width:100%;height:38px;min-width:0}
-    button{font:inherit;border:1px solid var(--border,#ddd);border-radius:8px;padding:8px 12px;background:var(--secondary,#f2eff9);color:inherit;cursor:pointer}
-    @media(max-width:540px){.variant{grid-template-columns:1fr;gap:5px}section{padding:16px}}
-    </style><h1>Welcher Filter klingt für dich besser?</h1><p>Dieselben Stellen aus deinen Aufnahmen, jeweils in vier Varianten. Beim Wechsel startet die neue Variante an derselben Stelle. Die Lautstärke am Gerät bitte gleich lassen.</p><button id="reset" type="button">Alle Hörproben auf Anfang</button>'''
-    page += ''.join(cards)
-    page += '''<p>Die Version „Stimme anheben“ ist absichtlich lauter. Achte zusätzlich darauf, ob Wörter verständlicher werden und leise Stimmen natürlich bleiben. Originale und Transkripte wurden für diesen Vergleich nicht verändert.</p><script>
-    let active=null;
-    document.querySelectorAll('audio').forEach(a=>a.addEventListener('play',()=>{
-      if(active&&active!==a&&active.closest('section')===a.closest('section')&&active.currentTime<24.8)a.currentTime=active.currentTime;
-      document.querySelectorAll('audio').forEach(b=>{if(b!==a)b.pause()});active=a;
-    }));
-    document.querySelector('#reset').onclick=()=>{active=null;document.querySelectorAll('audio').forEach(a=>{a.pause();a.currentTime=0})};
-    </script></html>'''
-    page = compact(page)
-    (OUT / 'index.html').write_text(page)
+    # Layout und Abspiellogik liefert allein compact(); Hinweise werden explizit übergeben.
+    page = compact(''.join(cards), titel='Filtervergleich',
+                   hinweis='Dieselben Stellen aus deinen Aufnahmen, jeweils in vier Varianten. Beim Wechsel startet '
+                           'die neue Variante an derselben Stelle. „Stimme anheben“ ist absichtlich lauter: Achte darauf, '
+                           'ob Wörter verständlicher werden und leise Stimmen natürlich bleiben. Die Lautstärke am Gerät '
+                           'bitte gleich lassen. Originale und Transkripte wurden nicht verändert.')
+    (OUT / 'index.html').write_text(page, encoding='utf-8')
     portable = page
     for path in OUT.glob('*.mp3'):
         encoded = base64.b64encode(path.read_bytes()).decode()
         portable = portable.replace(f'src="{path.name}"', f'src="data:audio/mpeg;base64,{encoded}"')
-    (OUT / 'hoervergleich.html').write_text(portable)
-    (OUT / 'rezept.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+    (OUT / 'hoervergleich.html').write_text(portable, encoding='utf-8')
+    (OUT / 'rezept.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     print('Fertig:', OUT / 'index.html', flush=True)
 
 

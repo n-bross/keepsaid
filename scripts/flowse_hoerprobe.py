@@ -9,6 +9,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT / 'tools/speech-lab/FlowSE'
 sys.path.insert(0, str(REPO))
+CHECKPOINT_SHA256 = 'c342175051d1ca38338993228e8a632181b9b556f9f1e310ac3e07bef54f446f'
+
+
+def sha256_datei(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for block in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def main():
@@ -28,6 +37,9 @@ def main():
     conf = yaml.safe_load((REPO / 'config/train.yaml').read_text())['model']
     vocab, size = get_tokenizer(str(REPO / conf['tokenizer_path']), 'custom')
     checkpoint = ROOT / 'tools/speech-lab/flowse-model/wenetspeech4tts_Premium.pt.tar'
+    checkpoint_sha = sha256_datei(checkpoint)
+    if checkpoint_sha != CHECKPOINT_SHA256:
+        raise ValueError(f'FlowSE-Checkpoint weicht ab: {checkpoint_sha}')
     print('Lade FlowSE-Gewichte', flush=True)
     state = torch.load(checkpoint, map_location='cpu', mmap=True, weights_only=False)
     network = CFM(transformer=DiT(**conf['arch'], text_num_embeds=size, mel_dim=100),
@@ -64,7 +76,14 @@ def main():
     chunk_info = []
     context = 12000
     source_hash = hashlib.sha256((out / 'anfang-original.wav').read_bytes()).hexdigest()
-    cache = out / ('flowse-chunks-amp-v1-' + source_hash[:16])
+    # Cache gilt nur für genau diese Quelle und dieses Rezept (Modell, Vocoder, Gerät, Präzision, ...).
+    precision = 'MPS autocast float16' if device == 'mps' else 'float32'
+    recipe = {'source_sha256': source_hash, 'checkpoint_sha256': checkpoint_sha,
+              'vocoder_sha256': sha256_datei(vocoder_path), 'device': device, 'precision': precision,
+              'vocoder_device': 'cpu', 'steps': 32, 'drop_text': True, 'context': context,
+              'core': 5 * 24000, 'chunk_seed': '0 + chunk_index'}
+    recipe_hash = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+    cache = out / ('flowse-chunks-v2-' + recipe_hash[:16])
     cache.mkdir(exist_ok=True)
     for start in range(0, expected, 5 * 24000):
         ab, end = max(0, start-context), min(expected, start+5*24000+context)
@@ -108,13 +127,14 @@ def main():
     sf.write(out / 'anfang-flowse.wav', restored, 24000, subtype='FLOAT')
     (out / 'flowse-einstellungen.json').write_text(json.dumps({
         'checkpoint': str(checkpoint.relative_to(ROOT)), 'device': device,
-        'checkpoint_sha256': 'c342175051d1ca38338993228e8a632181b9b556f9f1e310ac3e07bef54f446f',
+        'checkpoint_sha256': checkpoint_sha, 'vocoder_sha256': recipe['vocoder_sha256'],
+        'cache_recipe_sha256': recipe_hash,
         'steps': 32, 'cfg_strength': 1.0, 'drop_text': True, 'seed': 0,
         'chunks': chunk_info, 'core_seconds': 5, 'context_seconds': 0.5,
-        'precision': 'MPS autocast float16' if device == 'mps' else 'float32',
+        'precision': precision,
         'vocoder_device': 'cpu', 'source_sha256': source_hash,
         'chunk_seed': '0 + chunk_index',
-    }, indent=2))
+    }, indent=2), encoding='utf-8')
     print('FlowSE fertig', flush=True)
 
 

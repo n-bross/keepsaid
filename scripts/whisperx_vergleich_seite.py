@@ -1,6 +1,7 @@
 """Build a local, portable listening + word timing comparison from real model results."""
 import base64
 import difflib
+import hashlib
 import re
 import unicodedata
 import json
@@ -24,12 +25,15 @@ def main():
     for name in ('groq','mlx','whisperx','groq-aligned','mlx-aligned'):
         path=WORK/(name+'.json')
         if not path.exists():continue
-        raw=clean(json.loads(path.read_text()))
+        raw=clean(json.loads(path.read_text(encoding='utf-8')))
         data[name]={'words':raw.get('word_segments',raw.get('words',[])),
                     'text':' '.join(s['text'].strip() for s in raw['segments']),
                     'source_sha256':raw['source_sha256']}
         if name.endswith('-aligned'):
             original=name.removesuffix('-aligned')
+            if original not in data:
+                # Verwaistes Alignment (z. B. mlx-aligned.json ohne mlx.json) überspringen.
+                del data[name];continue
             data[name]['text']=data[original]['text']
         # Render the actual complete transcript; never hide words the aligner omitted.
         tokens=re.findall(r'\S+',data[name]['text'])
@@ -39,13 +43,20 @@ def main():
         for block in matcher.get_matching_blocks():
             for j in range(block.size):mapped[block.a+j]=source_words[block.b+j]
         data[name]['words']=[{**mapped.get(i,{}),'word':text} for i,text in enumerate(tokens)]
-        (OUT/('transkript-'+name+'.txt')).write_text(data[name]['text']+'\n')
-    assert {'groq','whisperx','groq-aligned'}<=data.keys()
-    assert len({v['source_sha256'] for v in data.values()})==1,'Different source audio'
-    for variant in data.values():
+    # Vor jedem Schreiben prüfen (keine asserts: entfielen unter python -O).
+    missing={'groq','whisperx','groq-aligned'}-data.keys()
+    if missing:raise ValueError('Ergebnisse fehlen: '+', '.join(sorted(missing)))
+    # Gleiche Konvention wie der Erzeuger: SHA-256 über die Bytes der WAV.
+    audio_sha=hashlib.sha256((OUT/'whisperx-vergleich.wav').read_bytes()).hexdigest()
+    wrong=[name for name,v in data.items() if v['source_sha256']!=audio_sha]
+    if wrong:raise ValueError('Andere Quellaufnahme in: '+', '.join(wrong))
+    for name,variant in data.items():
         for w in variant['words']:
-            if w.get('start') is not None and w.get('end') is not None:
-                assert 0<=w['start']<=w['end']<=30.05,w
+            if w.get('start') is not None and w.get('end') is not None and not 0<=w['start']<=w['end']<=30.05:
+                raise ValueError(f'Ungültige Wortzeit in {name}: {w}')
+    mp3=(OUT/'whisperx-vergleich.mp3').read_bytes()
+    for name,v in data.items():
+        (OUT/('transkript-'+name+'.txt')).write_text(v['text']+'\n',encoding='utf-8')
     public={name:{'text':v['text'] if not name.endswith('-aligned') else '', 'words':[{k:w[k] for k in ('word','start','end') if k in w} for w in v['words']]} for name,v in data.items()}
     payload=json.dumps(public,ensure_ascii=False,allow_nan=False,separators=(',',':')).replace('<','\\u003c')
     page='''<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Soundcore · WhisperX vergleichen</title>
@@ -70,15 +81,15 @@ async function jump(side,t){const a=side==='left'?players[0]:players[1];for(cons
 for(const a of players){a.onplay=()=>{const previous=current;if(previous&&previous!==a&&keep)a.currentTime=previous.currentTime;for(const other of players)if(other!==a)other.pause();current=a;$('#status').textContent='';cancelAnimationFrame(raf);raf=requestAnimationFrame(tick)};a.ontimeupdate=()=>{if(a===current)update()};a.onseeked=()=>{if(!current||current.paused)current=a;update()};a.onpause=()=>{if(a===current){cancelAnimationFrame(raf);update()}};a.onerror=()=>$('#status').textContent='Audio konnte nicht geladen werden. Bitte die Seite neu laden.'}
 $('#provider').onchange=render;$('#mode').onchange=render;$('#keep').onclick=e=>{keep=!keep;e.currentTarget.setAttribute('aria-pressed',String(keep))};$('#reset').onclick=()=>{for(const a of players){a.pause();a.currentTime=0}current=null;cancelAnimationFrame(raf);update()};if(!DATA.mlx||!DATA['mlx-aligned'])$('#provider option[value=mlx]').remove();render();
 </script></html>'''.replace('PAYLOAD',payload)
-    (OUT/'whisperx-vergleich.html').write_text(page)
-    embedded='data:audio/mpeg;base64,'+base64.b64encode((OUT/'whisperx-vergleich.mp3').read_bytes()).decode()
+    (OUT/'whisperx-vergleich.html').write_text(page,encoding='utf-8')
+    embedded='data:audio/mpeg;base64,'+base64.b64encode(mp3).decode()
     portable=page.replace('src="whisperx-vergleich.mp3"','').replace('href="whisperx-vergleich.wav"','href="#"')
     bootstrap="const AUDIO="+json.dumps(embedded)+";document.querySelectorAll('audio').forEach(a=>a.src=AUDIO);document.querySelectorAll('#download-left,#download-right').forEach(a=>{a.href=AUDIO;a.download=a.id==='download-left'?'unser-system.mp3':'whisperx.mp3'});"
     portable=portable.replace('<script>','<script>'+bootstrap,1)
     # Text downloads are generated in-browser so the portable page works offline too.
     portable=portable.replace("$('#text-download-'+side).href='transkript-'+key+'.txt'", "$('#text-download-'+side).href='data:text/plain;charset=utf-8,'+encodeURIComponent(DATA[key].text);$('#text-download-'+side).download='transkript-'+key+'.txt'")
-    (OUT/'whisperx-vergleich-portabel.html').write_text(portable)
-    (OUT/'whisperx-ergebnisse.json').write_text(json.dumps(data,ensure_ascii=False,indent=2,allow_nan=False))
+    (OUT/'whisperx-vergleich-portabel.html').write_text(portable,encoding='utf-8')
+    (OUT/'whisperx-ergebnisse.json').write_text(json.dumps(data,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
     print('Vergleich erstellt:',OUT/'whisperx-vergleich.html')
 
 

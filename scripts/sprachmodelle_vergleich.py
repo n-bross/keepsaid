@@ -7,6 +7,7 @@ tools/speech-lab/.venv/bin/python scripts/sprachmodelle_vergleich.py seite
 import base64
 import importlib.metadata
 import json
+import math
 import os
 import subprocess
 import sys
@@ -19,6 +20,21 @@ SOURCE = OUT / 'anfang-original.wav'
 MODELS = ['mossformer2', 'resemble', 'frcrn', 'mossformergan', 'voicefixer']
 CLEARVOICE_MODELS = {'mossformer2': 'MossFormer2_SE_48K',
                      'frcrn': 'FRCRN_SE_16K', 'mossformergan': 'MossFormerGAN_SE_16K'}
+TOLERANZ_LU = 0.2
+USAGE = ('Aufruf: sprachmodelle_vergleich.py MODUS\n'
+         'Modell: ' + ', '.join(MODELS) + '\nSeite: seite, alle oder restauration')
+
+
+def messen(path):
+    """loudnorm-Messung; nicht messbare (stille/unter dem Gate liegende) Dateien ablehnen."""
+    probe = subprocess.run(['ffmpeg', '-nostdin', '-hide_banner', '-i', str(path), '-af',
+                            'loudnorm=I=-20:TP=-2:LRA=11:print_format=json', '-f', 'null', '-'],
+                           check=True, capture_output=True, text=True)
+    measured, _ = json.JSONDecoder().raw_decode(probe.stderr[probe.stderr.rfind('{'):])
+    for field in ('input_i', 'input_tp'):
+        if not math.isfinite(float(measured[field])):
+            raise ValueError(f'{path.name}: Lautheit nicht messbar ({field}={measured[field]}).')
+    return measured
 
 
 def generate(model):
@@ -71,16 +87,13 @@ def page(extended=False, restoration=False):
         if not source.is_file():
             raise FileNotFoundError(source)
         # Nur konstante Verstärkung pro Datei, keine zusätzliche Entrauschung.
-        probe = subprocess.run(['ffmpeg', '-nostdin', '-hide_banner', '-i', str(source), '-af',
-                                'loudnorm=I=-20:TP=-2:LRA=11:print_format=json', '-f', 'null', '-'],
-                               check=True, capture_output=True, text=True)
-        measured, _ = json.JSONDecoder().raw_decode(probe.stderr[probe.stderr.rfind('{'):])
-        measurements[key] = measured
+        measurements[key] = messen(source)
     # Gleiche integrierte Lautheit, begrenzt durch die Spitzen des Originals.
     target_i = min([-20] + [float(m['input_i']) - 2 - float(m['input_tp'])
                             for m in measurements.values()]) if matched else -20
     prefix = 'restauration' if restoration else ('alle' if extended else 'neu')
     output_measurements = {}
+    abweichungen = {}
     for key, title in variants:
         source = OUT / f'anfang-{key}.wav'
         measured = measurements[key]
@@ -92,36 +105,49 @@ def page(extended=False, restoration=False):
             # Bei sehr leisen Eingängen verändert das absolute LUFS-Gate die Messung.
             # Daher die tatsächliche Wiedergabedatei nachmessen und ggf. nachregeln.
             for _ in range(3):
-                probe = subprocess.run(['ffmpeg', '-nostdin', '-hide_banner', '-i', str(target), '-af',
-                                        'loudnorm=I=-20:TP=-2:LRA=11:print_format=json', '-f', 'null', '-'],
-                                       check=True, capture_output=True, text=True)
-                actual, _ = json.JSONDecoder().raw_decode(probe.stderr[probe.stderr.rfind('{'):])
+                actual = messen(target)
                 delta = target_i - float(actual['input_i'])
-                if abs(delta) < 0.2:
-                    output_measurements[key] = actual
+                if abs(delta) < TOLERANZ_LU:
                     break
                 gain = min(gain + delta, -2 - float(measured['input_tp']))
                 subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(source),
                                 '-af', f'volume={gain:.4f}dB', '-ac', '1', '-ar', '48000', '-b:a', '128k', str(target)], check=True)
+            # Die tatsächlich exportierte Datei immer messen, auch nach dem letzten Nachregeln.
+            actual = messen(target)
+            output_measurements[key] = actual
+            delta = target_i - float(actual['input_i'])
+            if abs(delta) >= TOLERANZ_LU:
+                abweichungen[key] = round(delta, 2)
+                print(f'Warnung: {target.name} weicht um {delta:.2f} LU vom Ziel ab.', flush=True)
         rows.append(f'<label class="variant"><span>{title}</span><audio controls preload="metadata" src="{target.name}"></audio></label>')
-    template = (OUT / 'anfang.html').read_text()
-    header = template.split('</style>')[0] + '</style>'
-    script = template[template.index('<script>'):]
-    document = header + '''<h1>Zwei andere Sprachmodelle</h1><p>Hörprobe 3 · 8. Oktober · 0:00–0:30. Direkt aus derselben Originalaufnahme verarbeitet. Die Wiedergabelautstärke wurde mit einer konstanten Verstärkung je Datei angenähert, soweit die Spitzen dies zulassen.</p><button id="reset" type="button">Alle auf Anfang</button><section><h2>Original gegen neue Modelle</h2><p>Beim Wechsel bleibt die Abspielposition erhalten.</p>''' + ''.join(rows) + '</section>' + script
+    # compact() rendert Layout und Abspiellogik selbst; keine fremde Vorlage nötig.
+    document = '''<h1>Zwei andere Sprachmodelle</h1><p>Hörprobe 3 · 8. Oktober · 0:00–0:30. Direkt aus derselben Originalaufnahme verarbeitet. Die Wiedergabelautstärke wurde mit einer konstanten Verstärkung je Datei angenähert, soweit die Spitzen dies zulassen.</p><button id="reset" type="button">Alle auf Anfang</button><section><h2>Original gegen neue Modelle</h2><p>Beim Wechsel bleibt die Abspielposition erhalten.</p>''' + ''.join(rows) + '</section>'
     if matched:
         document = document.replace('Zwei andere Sprachmodelle', 'Sprachmodelle im Vergleich')
-        document = document.replace('Die Wiedergabelautstärke wurde mit einer konstanten Verstärkung je Datei angenähert, soweit die Spitzen dies zulassen.', 'Die integrierte Lautstärke ist angeglichen. Bitte die Gerätelautstärke bei Bedarf erhöhen und zwischen den Varianten gleich lassen.')
+        if not abweichungen:
+            document = document.replace('Die Wiedergabelautstärke wurde mit einer konstanten Verstärkung je Datei angenähert, soweit die Spitzen dies zulassen.', 'Die integrierte Lautstärke ist angeglichen. Bitte die Gerätelautstärke bei Bedarf erhöhen und zwischen den Varianten gleich lassen.')
     if extended:
         document = document.replace('</section>', '</section><section><h2>SAM Audio · Zugang fehlt</h2><p>Der Download der Modellgewichte wurde mit HTTP 401 abgewiesen. Meta verlangt eine Anmeldung und Freischaltung bei Hugging Face. <a href="https://huggingface.co/facebook/sam-audio-small" target="_blank" rel="noopener">Modellzugang beantragen</a>. Für SAM Audio liegt deshalb noch keine Hörprobe vor.</p></section>', 1)
     if restoration:
         document = document.replace('</section>', '<p>FlowSE wurde ohne Textvorgabe in kurzen, überlappenden Abschnitten berechnet und anschließend zusammengeblendet.</p></section>', 1)
     basename = 'voicefixer-flowse' if restoration else ('alle-modelle' if extended else 'neue-modelle')
-    document = compact(document)
-    (OUT / f'{basename}.html').write_text(document)
+    # compact() verwirft den Fließtext; Titel und Lautheitshinweis daher explizit übergeben.
+    if not matched:
+        hinweis = 'Lautstärke mit konstanter Verstärkung je Datei angenähert, soweit die Spitzen dies zulassen.'
+    elif abweichungen:
+        hinweis = ('Lautstärke nicht vollständig angeglichen: ' +
+                   ', '.join(f'{dict(variants)[k]} {d:+.1f} LU' for k, d in abweichungen.items()) + '.')
+    else:
+        hinweis = 'Die integrierte Lautstärke ist angeglichen. Gerätelautstärke zwischen den Varianten gleich lassen.'
+    if restoration:
+        hinweis += ' FlowSE wurde ohne Textvorgabe in kurzen, überlappenden Abschnitten berechnet.'
+    document = compact(document, titel='Sprachmodelle im Vergleich' if matched else 'Zwei andere Sprachmodelle',
+                       hinweis=hinweis)
+    (OUT / f'{basename}.html').write_text(document, encoding='utf-8')
     for key, _ in variants:
         target = OUT / f'{prefix}-{key}.mp3'
         document = document.replace(f'src="{target.name}"', f'src="data:audio/mpeg;base64,{base64.b64encode(target.read_bytes()).decode()}"')
-    (OUT / f'{basename}-portabel.html').write_text(document)
+    (OUT / f'{basename}-portabel.html').write_text(document, encoding='utf-8')
     metadata = {'source': str(SOURCE.relative_to(ROOT)), 'mossformer2': 'MossFormer2_SE_48K',
                 'resemble': {'nfe': 32, 'solver': 'midpoint', 'lambd': 0.5, 'tau': 0.5, 'device': 'cpu'},
                 'resemble_commit': subprocess.check_output(['git', '-C', str(ROOT / 'tools/speech-lab/resemble-enhance'), 'rev-parse', 'HEAD'], text=True).strip(),
@@ -130,6 +156,9 @@ def page(extended=False, restoration=False):
     metadata['target_lufs'] = target_i
     metadata['measurements'] = measurements
     metadata['output_measurements'] = output_measurements
+    if matched:
+        metadata['lautheit_angeglichen'] = not abweichungen
+        metadata['lautheit_abweichungen_lu'] = abweichungen
     if restoration:
         metadata['voicefixer'] = {'version': importlib.metadata.version('voicefixer'), 'mode': 0, 'cuda': False}
         metadata['flowse'] = json.loads((OUT / 'flowse-einstellungen.json').read_text())
@@ -139,6 +168,8 @@ def page(extended=False, restoration=False):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) != 2:
+        raise SystemExit(USAGE)
     os.chdir(ROOT)
     if sys.argv[1] == 'seite':
         page()
@@ -149,4 +180,4 @@ if __name__ == '__main__':
     elif sys.argv[1] in MODELS:
         generate(sys.argv[1])
     else:
-        raise SystemExit('Modell: mossformer2, resemble, frcrn, mossformergan; Seite: seite oder alle')
+        raise SystemExit(USAGE)

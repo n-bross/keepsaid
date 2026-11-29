@@ -30,6 +30,10 @@ def main(current_only=False):
     current=json.loads((WORK/'groq.json').read_text())
     if source!=current['source_sha256']:raise ValueError('Groq and WhisperX inputs differ.')
     native_file=WORK/'whisperx-asr.json'
+    if native_file.exists() and json.loads(native_file.read_text())['source_sha256']!=source:
+        # Alter ASR-Cache einer anderen WAV: neu erzeugen bzw. im Nur-Alignment-Modus ablehnen.
+        if current_only:raise ValueError('WhisperX-ASR-Cache stammt von anderer Eingabe.')
+        native_file.unlink()
     if not current_only and not native_file.exists():
         print('WhisperX: Whisper large-v3, CPU int8, Silero VAD, Deutsch',flush=True)
         started=time.monotonic()
@@ -54,10 +58,14 @@ def main(current_only=False):
         variants.append(('mlx-aligned',local['segments']))
     for name,segments in variants:
         path=WORK/(name+'.json')
-        if path.exists():continue
+        # Fingerabdruck der Eingabesegmente: geänderter Text/Grenzen erzwingen neues Alignment.
+        fingerprint=hashlib.sha256(json.dumps(segments,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+        if path.exists():
+            old=json.loads(path.read_text())
+            if old.get('source_sha256')==source and old.get('input_sha256')==fingerprint:continue
         print('Richte Wörter aus:',name,flush=True);started=time.monotonic()
         result=whisperx.align(segments,model,metadata,audio,'cpu',interpolate_method='ignore',return_char_alignments=False)
-        save(path,{**result,'source_sha256':source,'align_model':'VOXPOPULI_ASR_BASE_10K_DE',
+        save(path,{**result,'source_sha256':source,'input_sha256':fingerprint,'align_model':'VOXPOPULI_ASR_BASE_10K_DE',
                    'alignment_seconds':round(time.monotonic()-started,2)})
         print(name, len(result['word_segments']), 'Wörter',flush=True)
     save(WORK/'versions.json',{p:importlib.metadata.version(p) for p in
