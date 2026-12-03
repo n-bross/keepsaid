@@ -46,10 +46,42 @@ def anwenden(bereiche, korrekturen):
     return sorted(ergebnis, key=lambda s: (s['start'], s['end'], s['speaker']))
 
 
+from bisect import bisect_right
+
+
+class BereichIndex:
+    """Sortierter Intervall-Index für O(log n)-Überlappungsabfragen auf Sprecherbereichen."""
+
+    def __init__(self, bereiche):
+        self.bereiche = sorted(bereiche, key=lambda s: (s['start'], s['end']))
+        self.starts = [b['start'] for b in self.bereiche]
+        self.max_ends = []
+        m = -1.0
+        for b in self.bereiche:
+            if b['end'] > m:
+                m = b['end']
+            self.max_ends.append(m)
+
+    def ueberlappend(self, start, ende):
+        i = bisect_right(self.max_ends, start)
+        n = len(self.bereiche)
+        starts = self.starts
+        bereiche = self.bereiche
+        out = []
+        while i < n and starts[i] < ende:
+            b = bereiche[i]
+            if b['end'] > start:
+                out.append(b)
+            i += 1
+        return out
+
+
 def text_bereiche(segment, bereiche):
-    return [{**s, 'start': max(s['start'], segment['start']),
-             'end': min(s['end'], segment['end'])}
-            for s in bereiche if s['start'] < segment['end'] and s['end'] > segment['start']]
+    start, ende = segment['start'], segment['end']
+    kandidaten = bereiche.ueberlappend(start, ende) if isinstance(bereiche, BereichIndex) else bereiche
+    return [{**s, 'start': max(s['start'], start),
+             'end': min(s['end'], ende)}
+            for s in kandidaten if s['start'] < ende and s['end'] > start]
 
 
 def mit_unbekannten_bereichen(bereiche, text):

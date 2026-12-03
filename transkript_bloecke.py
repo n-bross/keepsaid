@@ -5,12 +5,15 @@ import hashlib
 import json
 import re
 
+from aufteilung import BereichIndex
+
 
 def sprecher_bei(start, ende, bereiche, fallback):
     scores = {}
-    for b in bereiche:
-        overlap = max(0, min(ende, b['end']) - max(start, b['start']))
-        if overlap:
+    kandidaten = bereiche.ueberlappend(start, ende) if isinstance(bereiche, BereichIndex) else bereiche
+    for b in kandidaten:
+        overlap = min(ende, b['end']) - max(start, b['start'])
+        if overlap > 0:
             scores[b['speaker']] = scores.get(b['speaker'], 0) + overlap
     return max(scores, key=lambda s: (scores[s], s == fallback)) if scores else fallback
 
@@ -90,6 +93,7 @@ def schnitte_abbilden(cuts, alt_text, neu_text):
 
 def bloecke(segmente, bereiche, namen, dauer, original_woerter=None):
     """original_woerter: Segment-ID -> Wortanker des unkorrigierten Texts (optional)."""
+    bereich_index = bereiche if isinstance(bereiche, BereichIndex) else BereichIndex(bereiche)
     result = []
     for s in segmente:
         if not s['text'].strip():
@@ -98,9 +102,9 @@ def bloecke(segmente, bereiche, namen, dauer, original_woerter=None):
         fallback = s.get('speaker') or '__unzugeordnet__'
         alt_words = (original_woerter or {}).get(s['id'])
         if s.get('korrigiert') and alt_words and isinstance(s.get('original'), str):
-            cuts = schnitte_abbilden(sprecher_schnitte(s, alt_words, bereiche, fallback), s['original'], s['text'])
+            cuts = schnitte_abbilden(sprecher_schnitte(s, alt_words, bereich_index, fallback), s['original'], s['text'])
         else:
-            cuts = sprecher_schnitte(s, words, bereiche, fallback)
+            cuts = sprecher_schnitte(s, words, bereich_index, fallback)
         for j, (a, speaker) in enumerate(cuts):
             b = cuts[j+1][0] if j+1 < len(cuts) else len(s['text'])
             raw = s['text'][a:b]

@@ -1,6 +1,7 @@
 """Lokale Sprecherprüfung: .venv/bin/python review_server.py"""
 import argparse
 import gzip
+import hashlib
 import json
 import mimetypes
 import math
@@ -8,6 +9,7 @@ import os
 import re
 import secrets
 import subprocess
+import tempfile
 import threading
 from functools import lru_cache
 import urllib.parse
@@ -18,6 +20,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from keepsaid_config import env, DEFAULT_SHARE
 from hoerfassungen import Hoerfassungen
+from honcho_sync import HonchoSync
+from import_ablage import ImportAblage, parse_multipart_stream, ENDUNGEN as IMPORT_ENDUNGEN
 from neutransk import Neutranskription
 from mosslaeufe import MossLaeufe
 from transkript_bloecke import bloecke, text_verteilen
@@ -27,20 +31,33 @@ from zusammenfassung import Zusammenfassungen
 from lesefassung import Lesefassungen, quelle as lesequelle
 from stimmen import Stimmen, Konflikt
 from titel import Titel, brauchbarer_titel, lade_env
-from aufteilung import original_bereiche, signatur, anwenden, text_bereiche, zeitwert, mit_unbekannten_bereichen
+from aufteilung import BereichIndex, original_bereiche, signatur, anwenden, text_bereiche, zeitwert, mit_unbekannten_bereichen
 
 BASIS = Path(__file__).resolve().parent
 ENDUNGEN = {'.ogg', '.opus', '.m4a', '.mp3', '.wav', '.flac', '.aac', '.mp4'}
 
 
+def _datei_sig(pfad):
+    try:
+        st = Path(pfad).stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 class Quelle:
-    def __init__(self, share, lokal=None):
+    def __init__(self, share, lokal=None, extra=None):
         self.share = share.rstrip('/')
         self.lokal = Path(lokal).resolve() if lokal else None
+        self.extra = Path(extra).resolve() if extra else None
 
     def lesen(self, ordner, datei):
         if Path(datei).name != datei or datei in {'.', '..'}:
             raise ValueError('Ungültiger Dateiname.')
+        if self.extra:
+            p = self.extra / ordner / datei
+            if p.is_file():
+                return p.read_bytes()
         if self.lokal:
             return (self.lokal / ordner / datei).read_bytes()
         url = self.share + '/' + ordner + '/' + urllib.parse.quote(datei, safe='')
@@ -50,12 +67,24 @@ class Quelle:
             return r.read()
 
     def liste(self, ordner):
+        namen = []
         if self.lokal:
-            return [p.name for p in (self.lokal / ordner).iterdir() if p.is_file()]
-        with urllib.request.urlopen(self.share + '/' + ordner + '/?ls', timeout=30) as r:
-            return [urllib.parse.unquote(f['href'].lstrip('/')) for f in json.load(r).get('files', [])]
+            basis_ordner = self.lokal / ordner
+            if basis_ordner.is_dir():
+                namen = [p.name for p in basis_ordner.iterdir() if p.is_file()]
+        else:
+            with urllib.request.urlopen(self.share + '/' + ordner + '/?ls', timeout=30) as r:
+                namen = [urllib.parse.unquote(f['href'].lstrip('/')) for f in json.load(r).get('files', [])]
+        if self.extra:
+            zusatz = self.extra / ordner
+            if zusatz.is_dir():
+                vorhanden = set(namen)
+                for p in zusatz.iterdir():
+                    if p.is_file() and p.name not in vorhanden:
+                        namen.append(p.name)
+        return namen
 
-    @lru_cache(maxsize=512)
+    @lru_cache(maxsize=4096)
     def json(self, ordner, datei):
         return json.loads(self.lesen(ordner, datei))
 
@@ -68,8 +97,14 @@ class Anwendung:
         # Koordiniert das Aktivieren neuer Fassungen mit Textkorrekturen: Eine Korrektur
         # wird gegen genau die Fassung geprüft und gespeichert, die beim Prüfen aktiv war.
         self.text_lock = threading.RLock()
-        self.clip_lock = threading.Semaphore(2)
+        self.clip_lock = threading.Semaphore(4)
         self.index = None
+        self._index_version = 0
+        self._dashboard_cache = None
+        self._triage_cache = {}
+        self._detail_cache = {}
+        self._detail_lock = threading.Lock()
+        self._html_cache = None
         self.text_undo = {}
         self.titel = Titel(stimmen.pfad.with_name("titel.sqlite3"))
         self.zusammenfassungen = Zusammenfassungen(stimmen.pfad.with_name("zusammenfassungen.sqlite3"))
@@ -78,6 +113,20 @@ class Anwendung:
         self.lesefassungen = Lesefassungen(stimmen.pfad.with_name("lesefassungen.sqlite3"))
         self.neu = Neutranskription(stimmen.pfad.with_name("neutranskription.sqlite3"))
         self.moss = MossLaeufe(stimmen.pfad.with_name("mosslaeufe.sqlite3"))
+        self.honcho = HonchoSync(stimmen.pfad.with_name("honcho.sqlite3"))
+        self.importe = ImportAblage(stimmen.pfad.parent / "importe")
+        if self.quelle.extra is None:
+            self.quelle.extra = self.importe.ordner
+
+    def _dashboard_sig(self):
+        return (
+            self._index_version,
+            self.stimmen._cache_sig(),
+            _datei_sig(self.moss.pfad),
+            _datei_sig(self.moss.pfad.with_name(self.moss.pfad.name + '-wal')),
+            _datei_sig(self.neu.pfad),
+            _datei_sig(self.titel.pfad),
+        )
 
     def aufnahmen(self, neu=False):
         with self.lock:
@@ -98,8 +147,16 @@ class Anwendung:
                     name = f[:-len('.stimmen.json')]
                     text = next((f'{name}.{s}.json' for s in ['gruendlich', 'schnell']
                                  if f'{name}.{s}.json' in texte), None)
-                    if text and name in audios:
-                        index[name] = {'name': name, 'audio': audios[name], 'transkript': text}
+                    if not text:
+                        continue
+                    hat_audio = name in audios
+                    if hat_audio or (name + '.json' in metadaten):
+                        index[name] = {
+                            'name': name,
+                            'audio': audios.get(name),
+                            'hat_audio': hat_audio,
+                            'transkript': text,
+                        }
                 def beschriften(eintrag):
                     name = eintrag['name']
                     daten = {}
@@ -126,31 +183,58 @@ class Anwendung:
                             titel = rest.replace('-', ' ').replace('_', ' ')
                     dauer = daten.get('audio_duration')  # Soundcore-Metadaten: Millisekunden.
                     dauer = dauer / 1000 if isinstance(dauer, (int, float)) and math.isfinite(dauer) and dauer > 0 else None
-                    if dauer is None and self.quelle.lokal:
-                        try:
-                            dauer = float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries',
-                                'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1',
-                                str(self.quelle.lokal / 'audio' / eintrag['audio'])], timeout=15, stderr=subprocess.DEVNULL))
-                            if not math.isfinite(dauer) or dauer <= 0:
+                    if dauer is None and eintrag.get('audio'):
+                        lokale_datei = self._lokaler_audiopfad(eintrag['audio'])
+                        if lokale_datei:
+                            try:
+                                dauer = float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries',
+                                    'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1',
+                                    str(lokale_datei)], timeout=15, stderr=subprocess.DEVNULL))
+                                if not math.isfinite(dauer) or dauer <= 0:
+                                    dauer = None
+                            except (OSError, ValueError, subprocess.SubprocessError):
                                 dauer = None
-                        except (OSError, ValueError, subprocess.SubprocessError):
-                            dauer = None
-                    eintrag.update(titel=titel or 'Noch kein KI-Titel', aufgenommen=daten.get('recorded_at'), dauer=dauer)
+                    eintrag.update(
+                        titel=titel or 'Noch kein KI-Titel',
+                        aufgenommen=daten.get('recorded_at'),
+                        dauer=dauer,
+                        quelle=daten.get('source'),
+                    )
                 with ThreadPoolExecutor(max_workers=8) as pool:
                     list(pool.map(beschriften, index.values()))
                 self.index = index
+                self._index_version += 1
+                self._dashboard_cache = None
             # Neue Titel aus dem Worker/Import werden ohne erneuten Share-Abruf sichtbar.
-            cache = self.titel.alle()
-            for eintrag in self.index.values():
-                if eintrag['titel'] == 'Noch kein KI-Titel' and eintrag['name'] in cache:
-                    eintrag['titel'] = cache[eintrag['name']]
+            if any(e['titel'] == 'Noch kein KI-Titel' for e in self.index.values()):
+                cache = self.titel.alle()
+                for eintrag in self.index.values():
+                    if eintrag['titel'] == 'Noch kein KI-Titel' and eintrag['name'] in cache:
+                        eintrag['titel'] = cache[eintrag['name']]
             return list(self.index.values())
+
+    def _lokaler_audiopfad(self, datei):
+        if not datei:
+            return None
+        imp = self.importe.ordner / 'audio' / datei
+        if imp.is_file():
+            return imp
+        if self.quelle.lokal:
+            p = self.quelle.lokal / 'audio' / datei
+            if p.is_file():
+                return p
+        w = BASIS / 'work' / datei
+        if w.is_file():
+            return w
+        return None
 
     def wortzeiten_automatisch(self):
         """Alle lokalen Aufnahmen einreihen; die Wortzeiten-Pool verarbeitet seriell."""
         if self.neu.statistik()['gesamt'] or not self.quelle.lokal or not os.environ.get('GROQ_API_KEY'):
             return
         for eintrag in self.aufnahmen():
+            if not eintrag.get('hat_audio', True):
+                continue
             try:
                 text = self.quelle.json('transkripte', eintrag['transkript'])
                 if any(gueltige_woerter(s.get('words') or []) for s in text.get('segments', [])):
@@ -162,10 +246,15 @@ class Anwendung:
     def audio_automatisch(self):
         if not self.quelle.lokal:
             return
-        for eintrag in sorted(self.aufnahmen(),key=lambda r:r.get('dauer') or 0):
+        deaktiviert = self.moss.alle_deaktiviert()
+        for eintrag in sorted(self.aufnahmen(), key=lambda r: r.get('dauer') or 0):
+            if not eintrag.get('hat_audio', True):
+                continue
             try:
-                self.hoerfassungen.anfordern(self.audio_pfad(eintrag['name']), prioritaet=10)
-                self.hoerfassungen.anfordern(self.audio_pfad(eintrag['name']), prioritaet=10, bereinigt=True)
+                pfad = self.audio_pfad(eintrag['name'])
+                self.hoerfassungen.anfordern(pfad, prioritaet=10)
+                if eintrag['name'] not in deaktiviert:
+                    self.hoerfassungen.anfordern(pfad, prioritaet=10, bereinigt=True)
             except (OSError, ValueError):
                 pass
 
@@ -175,28 +264,62 @@ class Anwendung:
             raise ValueError('Neutranskription bitte auf dem NAS starten.')
         if not os.environ.get('GROQ_API_KEY'):
             raise ValueError('Groq-API-Schlüssel fehlt.')
-        for r in sorted(self.aufnahmen(),key=lambda r:r.get('dauer') or 0):
-            self.neu.einreihen(r['name'],self.audio_pfad(r['name']),r.get('dauer'))
+        for r in sorted(self.aufnahmen(), key=lambda r: r.get('dauer') or 0):
+            if not r.get('hat_audio', True):
+                continue
+            self.neu.einreihen(r['name'], self.audio_pfad(r['name']), r.get('dauer'))
         self.neu.starten()
         return self.neu.statistik()
 
     def aktiver_text(self, name, datei, text, korrekturen):
-        """Aktive Neutranskription bzw. MossFormer-Fassung, gleich für detail() und dashboard()."""
+        """Aktive Neutranskription bzw. MossFormer- oder Roh-Fassung, gleich für detail() und dashboard()."""
         with self.text_lock:
+            moss_aus = self.moss.moss_deaktiviert(name)
             aktiv = self.neu.aktive_segmente(name, datei, text.get('segments', []), korrekturen)
-            moss_runs = self.moss.lesen(name, datei)
-            moss_aktiv = self.moss.aktive_fassung(name, datei, korrekturen, moss_runs)
-        text = {**text, 'segments': moss_aktiv['segments'] if moss_aktiv else aktiv}
-        return text, moss_runs, moss_aktiv
+            moss_runs = self.moss.lesen(name, datei, mit_daten=False)
+            roh_state = self.moss.roh_lesen(name, datei)
+            moss_aktiv = None
+            roh_aktiv = None
+            if moss_aus:
+                roh_aktiv = self.moss.roh_aktive_fassung(name, datei, korrekturen, roh_state)
+            else:
+                moss_aktiv = self.moss.aktive_fassung(name, datei, korrekturen, None)
+        if moss_aus:
+            segmente = roh_aktiv['segments'] if roh_aktiv else aktiv
+        else:
+            segmente = moss_aktiv['segments'] if moss_aktiv else aktiv
+        text = {**text, 'segments': segmente}
+        return text, moss_runs, moss_aktiv, moss_aus, roh_state, roh_aktiv
+
+    def _detail_sig(self, eintrag):
+        name = eintrag['name']
+        lokal_sigs = []
+        for base in (self.quelle.extra, self.quelle.lokal):
+            if base:
+                lokal_sigs.append(_datei_sig(base / 'transkripte' / eintrag['transkript']))
+                lokal_sigs.append(_datei_sig(base / 'stimmprofile' / (name + '.stimmen.json')))
+        return (
+            self._dashboard_sig(),
+            _datei_sig(self.wortzeiten.pfad),
+            _datei_sig(self.honcho.pfad),
+            _datei_sig(self.honcho.pfad.with_name(self.honcho.pfad.name + '-wal')),
+            tuple(lokal_sigs),
+        )
 
     def detail(self, name):
         eintrag = next((x for x in self.aufnahmen() if x['name'] == name), None)
         if not eintrag:
             raise ValueError('Aufnahme nicht gefunden.')
+        sig = self._detail_sig(eintrag)
+        with self._detail_lock:
+            cached = self._detail_cache.get(name)
+            if cached and cached[0] == sig:
+                return cached[1]
         profil = self.quelle.json('stimmprofile', name + '.stimmen.json')
         text = self.quelle.json('transkripte', eintrag['transkript'])
         modell = profil['modell']
         reviews = self.stimmen.reviews(name, modell)
+        mehrere = self.stimmen.mehrere_personen(name, modell)
         original = original_bereiche(text)
         basis = signatur(original)
         alle_aufteilungen = self.stimmen.aufteilungen(name, eintrag['transkript'], modell)
@@ -204,44 +327,51 @@ class Anwendung:
         bereiche = anwenden(mit_unbekannten_bereichen(original, text), korrekturen_zeit)
         gesperrt = self.stimmen.lernsperren(name, modell)
         korrekturen = self.stimmen.textkorrekturen(name, eintrag['transkript'])
-        neu_info = {'status':'fehlt'}
+        hat_audio = bool(eintrag.get('audio'))
+        neu_info = {'status': 'fehlt'}
         moss_runs = {}
         moss_aktiv = None
-        if self.quelle.lokal:
-            datei = self.audio_pfad(name)
-            text, moss_runs, moss_aktiv = self.aktiver_text(name, datei, text, korrekturen)
-            neu_info = self.neu.lesen(name,datei)
-            if moss_aktiv:
-                neu_info = {'status':'bereit','daten':moss_aktiv,'geschuetzt':False}
+        moss_aus = self.moss.moss_deaktiviert(name)
+        roh_state = {'status': 'fehlt', 'fortschritt': 0, 'error': ''}
+        roh_aktiv = None
+        lokale_datei = self._lokaler_audiopfad(eintrag.get('audio')) if hat_audio else None
+        if lokale_datei:
+            text, moss_runs, moss_aktiv, moss_aus, roh_state, roh_aktiv = self.aktiver_text(name, lokale_datei, text, korrekturen)
+            neu_info = self.neu.lesen(name, lokale_datei)
+            if moss_aus and roh_aktiv:
+                neu_info = {'status': 'bereit', 'daten': roh_aktiv, 'geschuetzt': False}
+            elif moss_aktiv:
+                neu_info = {'status': 'bereit', 'daten': moss_aktiv, 'geschuetzt': False}
             bereiche = anwenden(mit_unbekannten_bereichen(original, text), korrekturen_zeit)
+        bereich_index = BereichIndex(bereiche)
         segmente_text = []
         for i, segment in enumerate(text.get('segments', [])):
-            original = segment.get('text', '')
+            original_seg = segment.get('text', '')
             korrektur = korrekturen.get(i)
-            gueltig = korrektur and korrektur['original'] == original
-            anteile = text_bereiche(segment, bereiche)
-            segmente_text.append({**segment, 'bereiche': anteile, 'id': i, 'original': original,
-                'text': korrektur['text'] if gueltig else original, 'korrigiert': bool(gueltig)})
+            gueltig = korrektur and korrektur['original'] == original_seg
+            anteile = text_bereiche(segment, bereich_index)
+            segmente_text.append({**segment, 'bereiche': anteile, 'id': i, 'original': original_seg,
+                'text': korrektur['text'] if gueltig else original_seg, 'korrigiert': bool(gueltig)})
         wortdaten = None
         audio_info = {'status': 'fehlt'}
         audio_clean = {'status': 'fehlt'}
-        wortstatus = {'status': 'fehlt'}
-        try:
-            audio_pfad = self.audio_pfad(name)
-            audio_info = {**self.hoerfassungen.status(audio_pfad), 'version': self.hoerfassungen.ziel(audio_pfad).stem}
-            audio_clean = {**self.hoerfassungen.status(audio_pfad,True), 'version': self.hoerfassungen.ziel(audio_pfad,True).stem}
-            audio_basis = self.wortzeiten.basis(audio_pfad)
-            wortdaten = self.wortzeiten.lesen(name, audio_basis)
-            wortstatus = self.wortzeiten.status(name, audio_basis)
-        except (OSError, ValueError):
-            pass
+        wortstatus = {'status': 'bereit', 'woerter': 0} if not hat_audio else {'status': 'fehlt'}
+        if lokale_datei:
+            try:
+                audio_info = {**self.hoerfassungen.status(lokale_datei), 'version': self.hoerfassungen.ziel(lokale_datei).stem}
+                audio_clean = {**self.hoerfassungen.status(lokale_datei, True), 'version': self.hoerfassungen.ziel(lokale_datei, True).stem}
+                audio_basis = self.wortzeiten.basis(lokale_datei)
+                wortdaten = self.wortzeiten.lesen(name, audio_basis)
+                wortstatus = self.wortzeiten.status(name, audio_basis)
+            except (OSError, ValueError):
+                pass
         audio_dauer = text.get('audio_sekunden')
         if not isinstance(audio_dauer, (int, float)) or not math.isfinite(audio_dauer) or audio_dauer <= 0:
             audio_dauer = None
         eingebettet = gueltige_woerter([w for s in text.get('segments', []) for w in (s.get('words') or [])], audio_dauer)
         if neu_info.get('daten') is not None:
             wortdaten = neu_info['daten']
-            wortstatus = {'status':'bereit','woerter':len(wortdaten['words'])}
+            wortstatus = {'status': 'bereit', 'woerter': len(wortdaten['words'])}
         wortquelle = wortdaten['words'] if wortdaten else eingebettet
         if wortquelle:
             wortstatus = {'status': 'bereit', 'woerter': len(wortquelle)}
@@ -258,7 +388,7 @@ class Anwendung:
             segment['playback_end'] = woerter[-1]['end'] if woerter else None
             if woerter:
                 segment['bereiche'] = text_bereiche({'start': segment['playback_start'],
-                                                     'end': segment['playback_end']}, bereiche)
+                                                     'end': segment['playback_end']}, bereich_index)
         sprecher = []
         keys = list(profil['sprecher'])
         for bereich in bereiche:
@@ -275,30 +405,85 @@ class Anwendung:
                 'sekunden': sum(s['end']-s['start'] for s in segmente),
                 'clips': sorted(segmente, key=lambda s: s['end']-s['start'], reverse=True)[:3],
                 'vorschlag': kandidaten[0] if kandidaten else None, 'vorschlaege': kandidaten,
-                'lernbar': lernbar, 'manuell': key in gesperrt, 'benennbar': True,
+                'lernbar': lernbar, 'manuell': key in gesperrt, 'mehrere_personen': key in mehrere, 'benennbar': True,
                 'text': [s for s in segmente_text if any(b['speaker'] == key for b in s['bereiche'])][:4]})
         dauer = wortdaten['duration'] if wortdaten else (eintrag.get('dauer') or text.get('audio_sekunden'))
         if not isinstance(dauer, (int, float)) or not math.isfinite(dauer) or dauer <= 0:
             dauer = max([s['end'] for s in bereiche] + [s['end'] for s in segmente_text] + [0])
-        return {'name': name, 'titel': eintrag['titel'], 'aufgenommen': eintrag['aufgenommen'],
+        honcho_info = self.honcho.alle_stati().get(name)
+        result = {'name': name, 'titel': eintrag['titel'], 'aufgenommen': eintrag['aufgenommen'],
+                'quelle': eintrag.get('quelle'), 'hat_audio': hat_audio,
                 'transkript_datei': eintrag['transkript'],
                 'modell': modell, 'sprecher': sprecher, 'namen': self.stimmen.namen(),
                 'audio': audio_info, 'audio_bereinigt': audio_clean,
-                'moss': {p:{k:v for k,v in state.items() if k!='daten'} for p,state in moss_runs.items()},
-                'transkript_anbieter': (moss_aktiv or {}).get('anbieter'),
-                'neutranskript': {**{k:v for k,v in neu_info.items() if k!='daten'},
-                    'vergleich': '\n'.join(s['text'] for s in (neu_info.get('daten') or {}).get('segments',[])) if neu_info.get('geschuetzt') else None},
-                'transkript': segmente_text, 'bloecke': bloecke(segmente_text, bereiche, reviews, dauer, original_woerter), 'bereiche': bereiche, 'dauer': dauer, 'wortzeiten': wortstatus,
+                'moss': {p: {k: v for k, v in state.items() if k != 'daten'} for p, state in moss_runs.items()},
+                'moss_deaktiviert': moss_aus,
+                'ohne_moss': {k: v for k, v in roh_state.items() if k != 'daten'},
+                'transkript_anbieter': (roh_aktiv or {}).get('anbieter') if moss_aus else (moss_aktiv or {}).get('anbieter'),
+                'honcho': honcho_info,
+                'neutranskript': {**{k: v for k, v in neu_info.items() if k != 'daten'},
+                    'vergleich': '\n'.join(s['text'] for s in (neu_info.get('daten') or {}).get('segments', [])) if neu_info.get('geschuetzt') else None},
+                'transkript': segmente_text, 'bloecke': bloecke(segmente_text, bereich_index, reviews, dauer, original_woerter), 'bereiche': bereiche, 'dauer': dauer, 'wortzeiten': wortstatus,
                 'aufteilungen': korrekturen_zeit, 'aufteilung_basis': basis,
                 'aufteilung_version': [k['id'] for k in alle_aufteilungen],
                 'aufteilung_veraltet': len(alle_aufteilungen)-len(korrekturen_zeit)}
+        if not (audio_info.get('status') in ('wartet', 'laeuft') or audio_clean.get('status') in ('wartet', 'laeuft')
+                or wortstatus.get('status') in ('wartet', 'laeuft') or roh_state.get('status') in ('wartet', 'laeuft')):
+            with self._detail_lock:
+                if len(self._detail_cache) >= 16 and name not in self._detail_cache:
+                    self._detail_cache.pop(next(iter(self._detail_cache)))
+                self._detail_cache[name] = (sig, result)
+        return result
+
+    def detail_kompakt(self, name, seite=0, limit=40, focus_segment=None, extra=None):
+        """Schlanke, seitenweise Fassung von detail() für den Browser (spart >95% Traffic bei langen Aufnahmen)."""
+        d = self.detail(name)
+        alle_bloecke = d['bloecke']
+        limit = max(1, min(int(limit or 40), 200))
+        gesamt = len(alle_bloecke)
+        seiten = max(1, math.ceil(gesamt / limit)) if gesamt else 1
+        focus_block_id = None
+        if focus_segment is not None:
+            idx = next((i for i, b in enumerate(alle_bloecke) if any(p['segment'] == focus_segment for p in b.get('parts', []))), None)
+            if idx is not None:
+                seite = idx // limit
+                focus_block_id = alle_bloecke[idx]['id']
+        seite = max(0, min(int(seite or 0), seiten - 1))
+        ausschnitt = alle_bloecke[seite * limit:(seite + 1) * limit]
+        if ausschnitt:
+            p_start = min((b['start'] for b in ausschnitt if b.get('start') is not None), default=0)
+            p_end = max((b['end'] for b in ausschnitt if b.get('end') is not None), default=d['dauer'])
+            bereiche_seite = [b for b in d['bereiche'] if b['start'] <= p_end + 1 and b['end'] >= p_start - 1]
+        else:
+            bereiche_seite = []
+        sprecher_kurz = [{k: v for k, v in sp.items() if k != 'text'} for sp in d['sprecher']]
+        zusammenfassung = self.zusammenfassungen.lesen(d['name'], self.zusammenfassung_text(d))
+        out = {
+            **{k: v for k, v in d.items() if k not in {'transkript', 'bloecke', 'bereiche', 'sprecher'}},
+            'sprecher': sprecher_kurz,
+            'bloecke': ausschnitt,
+            'bereiche': bereiche_seite,
+            'bloecke_gesamt': gesamt,
+            'seite': seite,
+            'limit': limit,
+            'seiten': seiten,
+            'kompakt': True,
+            'focus_block_id': focus_block_id,
+            'block_zeiten': [[b['start'], b['end']] for b in alle_bloecke],
+            'zusammenfassung': zusammenfassung,
+        }
+        if extra:
+            out.update(extra)
+        return out
 
     def audio_pfad(self, name, eintrag=None):
         eintrag = eintrag or next((r for r in self.aufnahmen() if r['name'] == name), None)
         if not eintrag:
             raise ValueError('Aufnahme nicht gefunden.')
-        pfad = self.quelle.lokal / 'audio' / eintrag['audio'] if self.quelle.lokal else BASIS / 'work' / eintrag['audio']
-        if not pfad.is_file():
+        if not eintrag.get('audio'):
+            raise ValueError('Diese Aufnahme enthält nur ein Transkript ohne Audiodatei.')
+        pfad = self._lokaler_audiopfad(eintrag['audio'])
+        if not pfad:
             raise ValueError('Die Wortzeiten können direkt auf dem NAS mit den lokalen Audiodateien erstellt werden.')
         return pfad
 
@@ -311,43 +496,256 @@ class Anwendung:
 
     def dashboard(self):
         aufnahmen = self.aufnahmen()
-        offen, bestaetigt, stimmen_gesamt, fehler = [], 0, 0, 0
+        sig = self._dashboard_sig()
+        cached = self._dashboard_cache
+        if cached and cached[0] == sig:
+            return cached[1]
+        # Alle Review-Tabellen einmalig im Batch laden statt N SQLite-Verbindungen pro Aufruf.
+        alle_reviews = self.stimmen.alle_reviews()
+        alle_aufteilungen = self.stimmen.alle_aufteilungen()
+        alle_korrekturen = self.stimmen.alle_textkorrekturen()
+        alle_mehrere = self.stimmen.alle_mehrere_personen()
+        moss_kurz = self.moss.alle_status_kurz()
+        neu_hat_daten = bool(self.neu.statistik()['fertig'])
+        offen, bestaetigt, stimmen_gesamt, fehler, mehrere_gesamt, offene_stimmen = [], 0, 0, 0, 0, 0
         # Der NAS liest diese kleinen JSON-Dateien lokal. Keine Audioabrufe.
         def zaehlen(eintrag):
             try:
                 name = eintrag['name']
                 profil = self.quelle.json('stimmprofile', name + '.stimmen.json')
                 text = self.quelle.json('transkripte', eintrag['transkript'])
+                modell = profil['modell']
                 original = original_bereiche(text)
                 basis = signatur(original)
-                korrekturen = [k for k in self.stimmen.aufteilungen(name, eintrag['transkript'], profil['modell'])
+                korrekturen = [k for k in alle_aufteilungen.get((name, eintrag['transkript'], modell), [])
                                if k['basis'] == basis]
-                if self.quelle.lokal:
-                    # Dieselben aktiven Segmente wie detail(), sonst stimmen Zähler und Sprung nicht.
-                    text = self.aktiver_text(name, self.audio_pfad(name, eintrag), text,
-                                             self.stimmen.textkorrekturen(name, eintrag['transkript']))[0]
+                hat_override = (
+                    neu_hat_daten
+                    or name in moss_kurz['hat_moss']
+                    or name in moss_kurz['hat_roh']
+                )
+                if hat_override and eintrag.get('audio'):
+                    lokale_datei = self._lokaler_audiopfad(eintrag['audio'])
+                    if lokale_datei:
+                        # Dieselben aktiven Segmente wie detail(), sonst stimmen Zähler und Sprung nicht.
+                        text = self.aktiver_text(
+                            name, lokale_datei, text,
+                            alle_korrekturen.get((name, eintrag['transkript']), {}),
+                        )[0]
                 bereiche = anwenden(mit_unbekannten_bereichen(original, text), korrekturen)
-                namen = self.stimmen.reviews(name, profil['modell'])
+                namen = alle_reviews.get((name, modell), {})
+                mehr = alle_mehrere.get((name, modell), set())
                 ids = {b['speaker'] for b in bereiche}
-                offen = {sp for sp in ids if not namen.get(sp)}
-                erster = next((b for b in bereiche if b['speaker'] in offen), None)
+                offen_ids = {sp for sp in ids if not namen.get(sp) and sp not in mehr}
+                mehr_ids = {sp for sp in ids if sp in mehr and not namen.get(sp)}
+                erster = next((b for b in bereiche if b['speaker'] in offen_ids), None)
                 segment = next((i for i, s in enumerate(text.get('segments', [])) if erster and
                                 s['start'] < erster['end'] and s['end'] > erster['start']), 0)
-                return eintrag, len(ids), len(offen), segment
+                return eintrag, len(ids), len(offen_ids), len(mehr_ids), segment
             except (OSError, ValueError, KeyError, TypeError):
-                return eintrag, None, 0, 0
+                return eintrag, None, 0, 0, 0
         with ThreadPoolExecutor(max_workers=6) as pool:
-            for eintrag, anzahl, offen_anzahl, segment in pool.map(zaehlen, aufnahmen):
+            for eintrag, anzahl, offen_anzahl, mehr_anzahl, segment in pool.map(zaehlen, aufnahmen):
                 if anzahl is None:
                     fehler += 1
                     continue
                 stimmen_gesamt += anzahl
-                bestaetigt += anzahl-offen_anzahl
+                bestaetigt += anzahl - offen_anzahl - mehr_anzahl
+                mehrere_gesamt += mehr_anzahl
+                offene_stimmen += offen_anzahl
                 if offen_anzahl:
                     offen.append({**eintrag, 'offen': offen_anzahl, 'segment': segment})
-        return {'aufnahmen_gesamt': len(aufnahmen), 'personen_gesamt': len(self.stimmen.namen()),
-                'zuordnungen_bestaetigt': bestaetigt, 'stimmen_gesamt': stimmen_gesamt,
-                'offene_aufnahmen': offen, 'nicht_geladen': fehler}
+        result = {
+            'aufnahmen_gesamt': len(aufnahmen),
+            'personen_gesamt': len(self.stimmen.namen()),
+            'zuordnungen_bestaetigt': bestaetigt,
+            'stimmen_gesamt': stimmen_gesamt,
+            'offene_stimmen': offene_stimmen,
+            'mehrere_gesamt': mehrere_gesamt,
+            'offene_aufnahmen': offen,
+            'nicht_geladen': fehler,
+        }
+        self._dashboard_cache = (sig, result)
+        return result
+
+    def schnellzuordnung(self, limit=50, modus='alle'):
+        """Liefert kurze, direkt abspielbare Stimmproben offener Sprecher für die 1-Klick-Zuordnung."""
+        aufnahmen = self.aufnahmen()
+        sig = self._dashboard_sig()
+        cached = self._triage_cache.get(modus)
+        if cached and cached[0] == sig:
+            full = cached[1]
+            return {
+                'offen_gesamt': full['offen_gesamt'],
+                'mehrere_gesamt': full['mehrere_gesamt'],
+                'namen': full['namen'],
+                'eintraege': full['eintraege'][:max(1, min(int(limit or 50), 200))],
+            }
+        alle_reviews = self.stimmen.alle_reviews()
+        alle_aufteilungen = self.stimmen.alle_aufteilungen()
+        alle_mehrere = self.stimmen.alle_mehrere_personen()
+        moss_deaktiviert = self.moss.alle_deaktiviert()
+        alle_gesperrt = {}
+        with self.stimmen.db() as db:
+            for r in db.execute('SELECT aufnahme, modell, sprecher FROM lernsperren'):
+                alle_gesperrt.setdefault((r['aufnahme'], r['modell']), set()).add(r['sprecher'])
+        eintraege = []
+        mehrere_gesamt = 0
+        for eintrag in aufnahmen:
+            if not eintrag.get('audio'):
+                continue
+            name = eintrag['name']
+            lokale_datei = self._lokaler_audiopfad(eintrag.get('audio'))
+            hat_moss = bool(lokale_datei and (self.moss.audio / (self.moss.basis(lokale_datei) + '.mp3')).is_file())
+            try:
+                profil = self.quelle.json('stimmprofile', name + '.stimmen.json')
+                text = self.quelle.json('transkripte', eintrag['transkript'])
+            except (OSError, ValueError):
+                continue
+            modell = profil['modell']
+            reviews = alle_reviews.get((name, modell), {})
+            mehr = alle_mehrere.get((name, modell), set())
+            gesperrt = alle_gesperrt.get((name, modell), set())
+            original = original_bereiche(text)
+            basis = signatur(original)
+            korrekturen = [k for k in alle_aufteilungen.get((name, eintrag['transkript'], modell), [])
+                           if k['basis'] == basis]
+            bereiche = anwenden(mit_unbekannten_bereichen(original, text), korrekturen)
+            segmente = text.get('segments', [])
+            sprecher_ids = list(dict.fromkeys([b['speaker'] for b in bereiche]))
+            for sp_id in sprecher_ids:
+                if sp_id == '__unzugeordnet__':
+                    continue
+                if reviews.get(sp_id):
+                    continue
+                if sp_id in mehr:
+                    mehrere_gesamt += 1
+                    continue
+                sp_bereiche = [b for b in bereiche if b['speaker'] == sp_id and (b['end'] - b['start']) >= 0.4]
+                if not sp_bereiche:
+                    continue
+                # Bevorzuge klare Ausschnitte (5–12 s) und wähle bis zu 10 verteilte Stellen derselben Stimme.
+                def clip_rang(b):
+                    d = b['end'] - b['start']
+                    klasse = 0 if 5.0 <= d <= 12.0 else (1 if 3.0 <= d < 5.0 or d > 12.0 else 2)
+                    return (klasse, -min(d, 15.0))
+                sortiert = sorted(sp_bereiche, key=clip_rang)
+                top_clips = []
+                for c in sortiert:
+                    if len(top_clips) >= 10:
+                        break
+                    if all(abs(c['start'] - x['start']) >= 15.0 for x in top_clips):
+                        top_clips.append(c)
+                if len(top_clips) < 10:
+                    bereits = {id(x) for x in top_clips}
+                    for c in sortiert:
+                        if len(top_clips) >= 10:
+                            break
+                        if id(c) not in bereits:
+                            top_clips.append(c)
+                clips = []
+                for idx, c in enumerate(top_clips):
+                    dauer_c = round(min(c['end'] - c['start'], 12.0), 2)
+                    ende_c = round(c['start'] + dauer_c, 2)
+                    zitate = [
+                        s['text'].strip() for s in segmente
+                        if s.get('text', '').strip() and s['start'] < ende_c and s['end'] > c['start']
+                    ]
+                    clips.append({
+                        'index': idx,
+                        'start': round(c['start'], 2),
+                        'ende': ende_c,
+                        'dauer': dauer_c,
+                        'text': ' '.join(zitate)[:260],
+                    })
+                p = profil.get('sprecher', {}).get(sp_id, {})
+                lernbar = bool(p.get('vektor')) and sp_id not in gesperrt
+                vorschlaege = self.stimmen.vorschlaege(p['vektor'], modell, (name, sp_id), limit=6) if lernbar else []
+                top_score = vorschlaege[0]['aehnlichkeit'] if vorschlaege else 0.0
+                if modus == 'vorschlag' and not vorschlaege:
+                    continue
+                if modus == 'ohne_vorschlag' and vorschlaege:
+                    continue
+                eintraege.append({
+                    'aufnahme': name,
+                    'titel': eintrag['titel'],
+                    'aufgenommen': eintrag['aufgenommen'],
+                    'dauer_aufnahme': eintrag.get('dauer'),
+                    'sprecher': sp_id,
+                    'modell': modell,
+                    'sekunden': round(sum(b['end'] - b['start'] for b in sp_bereiche), 1),
+                    'lernbar': lernbar,
+                    'hat_moss': hat_moss,
+                    'moss_deaktiviert': name in moss_deaktiviert,
+                    'clips': clips,
+                    'vorschlaege': vorschlaege,
+                    'top_score': top_score,
+                })
+        # Höchste Stimmähnlichkeit / meiste Redezeit zuerst -> maximaler Durchsatz.
+        eintraege.sort(key=lambda x: (-x['top_score'], -x['sekunden'], x['aufnahme']))
+        offen_gesamt = len(eintraege)
+        full = {
+            'offen_gesamt': offen_gesamt,
+            'mehrere_gesamt': mehrere_gesamt,
+            'namen': self.stimmen.namen(),
+            'eintraege': eintraege,
+        }
+        self._triage_cache[modus] = (sig, full)
+        return {
+            **full,
+            'eintraege': eintraege[:max(1, min(int(limit or 50), 200))],
+        }
+
+    def honcho_uebersicht(self):
+        aufnahmen = self.aufnahmen()
+        alle_reviews = self.stimmen.alle_reviews()
+        alle_stati = self.honcho.alle_stati()
+        cfg = self.honcho.oeffentliche_config()
+        liste = []
+        for r in aufnahmen:
+            name = r['name']
+            try:
+                profil = self.quelle.json('stimmprofile', name + '.stimmen.json')
+                modell = profil['modell']
+                sprecher_ids = list(profil.get('sprecher', {}).keys())
+            except (OSError, ValueError, KeyError):
+                modell = ''
+                sprecher_ids = []
+            reviews = alle_reviews.get((name, modell), {})
+            benannt = sum(1 for sid in sprecher_ids if reviews.get(sid))
+            sync = alle_stati.get(name)
+            liste.append({
+                'name': name,
+                'titel': r['titel'],
+                'aufgenommen': r['aufgenommen'],
+                'dauer': r.get('dauer'),
+                'hat_audio': bool(r.get('audio')),
+                'quelle': r.get('quelle'),
+                'sprecher_gesamt': len(sprecher_ids),
+                'sprecher_benannt': benannt,
+                'alle_benannt': bool(sprecher_ids) and benannt >= len(sprecher_ids),
+                'sync': sync,
+            })
+        return {
+            'config': cfg,
+            'batch': self.honcho.batch_status(),
+            'personen': self.stimmen.namen(),
+            'aufnahmen': liste,
+        }
+
+    def moss_modus_setzen(self, name, aktiv, neu_transkribieren=True, erzwingen=False):
+        eintrag = next((x for x in self.aufnahmen() if x['name'] == name), None)
+        if not eintrag:
+            raise ValueError('Aufnahme nicht gefunden.')
+        self.moss.setze_moss_aktiv(name, bool(aktiv))
+        if not aktiv and eintrag.get('audio'):
+            lokale_datei = self._lokaler_audiopfad(eintrag['audio'])
+            if lokale_datei:
+                self.hoerfassungen.anfordern(lokale_datei, prioritaet=0, bereinigt=False)
+                if neu_transkribieren:
+                    self.moss.roh_einreihen(name, lokale_datei, eintrag.get('dauer'), erzwingen=bool(erzwingen))
+        self._dashboard_cache = None
+        return self.detail(name)
 
     def aufteilen(self, data):
         name = data['aufnahme']
@@ -407,14 +805,54 @@ class Anwendung:
             r.read(1)
         return url
 
-    @lru_cache(maxsize=96)
+    @lru_cache(maxsize=384)
+    def _clip_mp3(self, pfad_str, start, dauer):
+        """Extrem schnelles Ausschneiden ohne Re-Encoding aus fertigen MP3-Hörfassungen/MossFormer2."""
+        with self.clip_lock:
+            p = subprocess.run(
+                ['ffmpeg', '-nostdin', '-v', 'error', '-ss', str(start),
+                 '-i', pfad_str, '-t', str(dauer), '-c:a', 'copy', '-f', 'mp3', 'pipe:1'],
+                capture_output=True, timeout=30, check=True,
+            )
+        return p.stdout
+
+    def clip_ausschnitt(self, name, start, ende, moss=False):
+        """Schneller Audio-Ausschnitt ohne detail()-Neuberechnung, optional mit MossFormer2."""
+        eintrag = next((r for r in self.aufnahmen() if r['name'] == name), None)
+        if not eintrag:
+            raise ValueError('Aufnahme nicht gefunden.')
+        if not eintrag.get('audio'):
+            raise ValueError('Diese Aufnahme enthält keine Audiodatei.')
+        dauer_ges = eintrag.get('dauer')
+        if not isinstance(dauer_ges, (int, float)) or not math.isfinite(dauer_ges) or dauer_ges <= 0:
+            text = self.quelle.json('transkripte', eintrag['transkript'])
+            dauer_ges = text.get('audio_sekunden')
+            if not isinstance(dauer_ges, (int, float)) or not math.isfinite(dauer_ges) or dauer_ges <= 0:
+                bereiche = original_bereiche(text)
+                dauer_ges = max([b['end'] for b in bereiche] + [s.get('end', 0) for s in text.get('segments', [])] + [0])
+        if not start < ende <= dauer_ges + 0.05:
+            raise ValueError('Bitte Start und Ende innerhalb der Aufnahme wählen.')
+        dauer = min(ende - start, 15.0)
+        lokal = self._lokaler_audiopfad(eintrag['audio'])
+        if lokal:
+            kandidaten = []
+            if moss:
+                kandidaten.append(self.moss.audio / (self.moss.basis(lokal) + '.mp3'))
+                kandidaten.append(self.hoerfassungen.ziel(lokal, bereinigt=True))
+            kandidaten.append(self.hoerfassungen.ziel(lokal, bereinigt=False))
+            for mp3 in kandidaten:
+                if mp3.is_file():
+                    return self._clip_mp3(str(mp3), round(start, 2), round(dauer, 2)), 'audio/mpeg'
+        return self.clip(eintrag['audio'], start, dauer), 'audio/wav'
+
+    @lru_cache(maxsize=256)
     def clip(self, datei, start, dauer):
         if Path(datei).name != datei or datei in {'.', '..'}:
             raise ValueError('Ungültiger Dateiname.')
         with self.clip_lock:
-            lokal = self.quelle.lokal / 'audio' / datei if self.quelle.lokal else BASIS / 'work' / datei
+            lokal = self._lokaler_audiopfad(datei)
             optionen = []
-            if lokal.is_file():
+            if lokal:
                 quelle = str(lokal)
             else:
                 if self.quelle.lokal:
@@ -431,25 +869,50 @@ class Anwendung:
                 capture_output=True, timeout=60, check=True)
         return p.stdout
 
+    def html_laden(self, prefix=''):
+        pfad = BASIS / 'review_ui.html'
+        sig = _datei_sig(pfad)
+        cached = self._html_cache
+        if cached and cached[0] == (sig, prefix):
+            return cached[1], cached[2]
+        html = pfad.read_text(encoding='utf-8')
+        if prefix:
+            html = html.replace('<style>', f'<base href="{prefix}/"><style>', 1)
+        raw = html.encode('utf-8')
+        etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+        self._html_cache = ((sig, prefix), raw, etag)
+        return raw, etag
 
 
 class Handler(BaseHTTPRequestHandler):
-    def antwort(self, status, daten, typ='application/json; charset=utf-8'):
+    protocol_version = 'HTTP/1.1'
+    timeout = 15
+
+    def antwort(self, status, daten, typ='application/json; charset=utf-8', etag=None, cache_control='no-store'):
         if not isinstance(daten, bytes):
             daten = json.dumps(daten, ensure_ascii=False, separators=(',', ':')).encode()
+        if etag and self.headers.get('If-None-Match') == etag:
+            self.send_response(304)
+            self.send_header('ETag', etag)
+            self.send_header('Cache-Control', cache_control)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         komprimiert = False
         gzip_erlaubt = self.gzip_erlaubt(self.headers.get('Accept-Encoding', ''))
         if len(daten) >= 1024 and (typ.startswith('application/json') or typ.startswith('text/')) and gzip_erlaubt:
-            gepackt = gzip.compress(daten, compresslevel=3, mtime=0)
+            gepackt = gzip.compress(daten, compresslevel=6, mtime=0)
             if len(gepackt) < len(daten):
                 daten, komprimiert = gepackt, True
         self.send_response(status)
         self.send_header('Vary', 'Accept-Encoding')
         if komprimiert:
             self.send_header('Content-Encoding', 'gzip')
+        if etag:
+            self.send_header('ETag', etag)
         self.send_header('Content-Type', typ)
         self.send_header('Content-Length', str(len(daten)))
-        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Cache-Control', cache_control)
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.end_headers()
         self.wfile.write(daten)
@@ -484,15 +947,29 @@ class Handler(BaseHTTPRequestHandler):
     def app(self):
         return self.server.app
 
+    def _token_pruefen(self, erlaubt_import_token=False):
+        token = self.headers.get('X-Review-Token', '')
+        if token and token.isascii() and secrets.compare_digest(token, self.app.token):
+            return True
+        if erlaubt_import_token:
+            import_token = (env('IMPORT_TOKEN', '') or '').strip()
+            if import_token:
+                cand = (self.headers.get('X-Import-Token') or '').strip()
+                if not cand:
+                    auth = (self.headers.get('Authorization') or '').strip()
+                    if auth.lower().startswith('bearer '):
+                        cand = auth[7:].strip()
+                if cand and cand.isascii() and import_token.isascii() and secrets.compare_digest(cand, import_token):
+                    return True
+        return False
+
     def do_GET(self):
         try:
             pfad, q = self.route()
             if pfad == '/':
-                html = (BASIS / 'review_ui.html').read_text()
                 prefix = getattr(self.server, 'base_path', '')
-                if prefix:
-                    html = html.replace('<style>', f'<base href="{prefix}/"><style>', 1)
-                self.antwort(200, html.encode(), 'text/html; charset=utf-8')
+                raw, etag = self.app.html_laden(prefix)
+                self.antwort(200, raw, 'text/html; charset=utf-8', etag=etag, cache_control='no-cache')
             elif pfad == '/api/bibliothek':
                 # Konsistenter SQLite-Snapshot für den Mac-Worker, auch während Reviews.
                 with self.app.stimmen.db() as db:
@@ -507,36 +984,59 @@ class Handler(BaseHTTPRequestHandler):
             elif pfad == '/api/moss':
                 self.antwort(200, self.app.moss.statistik())
             elif pfad == '/api/moss-fassung':
-                state = self.app.moss.lesen(q['name'][0],self.app.audio_pfad(q['name'][0])).get(q['anbieter'][0],{})
-                self.antwort(200, {'status':state.get('status','fehlt'),'daten':state.get('daten')})
+                state = self.app.moss.lesen(q['name'][0], self.app.audio_pfad(q['name'][0])).get(q['anbieter'][0], {})
+                self.antwort(200, {'status': state.get('status', 'fehlt'), 'daten': state.get('daten')})
             elif pfad == '/api/neutranskription':
                 self.antwort(200, self.app.neu.statistik())
             elif pfad == '/api/dashboard':
                 self.antwort(200, self.app.dashboard())
+            elif pfad == '/api/schnellzuordnung':
+                limit = int(q.get('limit', ['50'])[0])
+                modus = q.get('filter', ['alle'])[0]
+                self.antwort(200, self.app.schnellzuordnung(limit=limit, modus=modus))
+            elif pfad == '/api/erkennung':
+                fenster = max(3, min(50, int(q.get('fenster', ['10'])[0])))
+                self.antwort(200, self.app.stimmen.erkennung_statistik(fenster=fenster))
+            elif pfad == '/api/honcho':
+                self.antwort(200, self.app.honcho_uebersicht())
+            elif pfad == '/api/import':
+                importe = [r for r in self.app.aufnahmen() if r.get('quelle')]
+                self.antwort(200, {
+                    'importe': importe,
+                    'audio_formate': sorted(IMPORT_ENDUNGEN),
+                    'transkript_formate': ['.json', '.srt', '.vtt', '.txt', '.md'],
+                    'import_token_aktiv': bool((env('IMPORT_TOKEN', '') or '').strip()),
+                })
             elif pfad == '/api/lesefassung':
                 d = self.app.detail(q['name'][0])
-                self.antwort(200, {'lesefassung':self.app.lesefassungen.lesen(d['name'],lesequelle(d))})
+                self.antwort(200, {'lesefassung': self.app.lesefassungen.lesen(d['name'], lesequelle(d))})
             elif pfad == '/api/zusammenfassung':
                 d = self.app.detail(q['name'][0])
                 self.antwort(200, {'zusammenfassung': self.app.zusammenfassungen.lesen(d['name'], self.app.zusammenfassung_text(d))})
             elif pfad == '/api/audio-status':
                 datei = self.app.audio_pfad(q['name'][0])
                 bereinigt = q.get('bereinigt') == ['1']
-                state = self.app.hoerfassungen.status(datei,bereinigt)
+                state = self.app.hoerfassungen.status(datei, bereinigt)
                 if state['status'] != 'fehler' or q.get('neu') == ['1']:
-                    state = self.app.hoerfassungen.anfordern(datei,bereinigt=bereinigt)
+                    state = self.app.hoerfassungen.anfordern(datei, bereinigt=bereinigt)
                 self.antwort(200, state)
             elif pfad == '/api/audio':
                 self.audio(q['name'][0], kompakt=q.get('kompakt') == ['1'], bereinigt=q.get('bereinigt') == ['1'], moss_asr=q.get('moss_asr') == ['1'])
             elif pfad == '/api/aufnahme':
-                self.antwort(200, self.app.detail(q['name'][0]))
+                name = q['name'][0]
+                if q.get('kompakt') == ['1']:
+                    seite = int(q.get('seite', ['0'])[0])
+                    limit = int(q.get('limit', ['40'])[0])
+                    focus = int(q['focus'][0]) if 'focus' in q and q['focus'][0] != '' else None
+                    self.antwort(200, self.app.detail_kompakt(name, seite=seite, limit=limit, focus_segment=focus))
+                else:
+                    self.antwort(200, self.app.detail(name))
             elif pfad == '/api/ausschnitt':
                 name = q['name'][0]
-                d = self.app.detail(name)
                 start, ende = zeitwert(q['start'][0]), zeitwert(q['ende'][0])
-                if not start < ende <= d['dauer']:
-                    raise ValueError('Bitte Start und Ende innerhalb der Aufnahme wählen.')
-                self.antwort(200, self.app.clip(self.app.index[name]['audio'], start, min(ende-start,15)), 'audio/wav')
+                moss = q.get('moss') == ['1']
+                daten, typ = self.app.clip_ausschnitt(name, start, ende, moss=moss)
+                self.antwort(200, daten, typ, cache_control='private, max-age=3600')
             elif pfad == '/api/clip':
                 name, speaker = q['name'][0], q['sprecher'][0]
                 d = self.app.detail(name)
@@ -544,6 +1044,8 @@ class Handler(BaseHTTPRequestHandler):
                 clip = sp['clips'][int(q.get('clip', ['0'])[0])]
                 start, dauer = clip['start'], min(clip['end']-clip['start'], 15)
                 eintrag = self.app.index[name]
+                if not eintrag.get('audio'):
+                    raise ValueError('Diese Aufnahme enthält keine Audiodatei.')
                 self.antwort(200, self.app.clip(eintrag['audio'], start, dauer), 'audio/wav')
             else:
                 self.antwort(404, {'error': 'Nicht gefunden.'})
@@ -557,22 +1059,25 @@ class Handler(BaseHTTPRequestHandler):
         eintrag = next((r for r in self.app.aufnahmen() if r['name'] == name), None)
         if not eintrag:
             raise ValueError('Aufnahme nicht gefunden.')
-        datei = eintrag['audio']
-        lokal = (self.app.quelle.lokal / 'audio' / datei if self.app.quelle.lokal else BASIS / 'work' / datei)
-        if not lokal.is_file():
+        datei = eintrag.get('audio')
+        if not datei:
+            raise ValueError('Diese Aufnahme enthält keine Audiodatei.')
+        lokal = self.app._lokaler_audiopfad(datei)
+        if not lokal:
             self.send_response(302)
             self.send_header('Location', self.app.quelle.share + '/audio/' + urllib.parse.quote(datei, safe=''))
+            self.send_header('Content-Length', '0')
             self.end_headers()
             return
         if moss_asr:
             lokal = self.app.moss.audio / (self.app.moss.basis(lokal)+'.flac')
             if not lokal.is_file():
-                return self.antwort(503, {'error':'MossFormer2 wird vorbereitet.'})
+                return self.antwort(503, {'error': 'MossFormer2 wird vorbereitet.'})
             datei = lokal.name
         if kompakt:
-            ziel = self.app.hoerfassungen.ziel(lokal,bereinigt)
+            ziel = self.app.hoerfassungen.ziel(lokal, bereinigt)
             if not ziel.is_file():
-                self.app.hoerfassungen.anfordern(lokal,bereinigt=bereinigt)
+                self.app.hoerfassungen.anfordern(lokal, bereinigt=bereinigt)
                 return self.antwort(503, {'error': 'Hörfassung wird vorbereitet.'})
             lokal, datei = ziel, ziel.name
         groesse = lokal.stat().st_size
@@ -618,29 +1123,165 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', '0')
         self.end_headers()
 
+    def _handle_import(self):
+        ct = self.headers.get('Content-Type', '')
+        laenge = int(self.headers.get('Content-Length', 0))
+        with tempfile.TemporaryDirectory(prefix='keepsaid-imp-') as tmp:
+            audio_pfad = None
+            audio_dateiname = ''
+            transkript_text = ''
+            transkript_dateiname = ''
+            titel = ''
+            aufgenommen = ''
+            quelle = 'import'
+            auto_transkribieren = True
+            if ct.lower().startswith('multipart/form-data'):
+                felder, dateien = parse_multipart_stream(self.rfile, ct, laenge, tmp)
+                titel = felder.get('titel', '')
+                aufgenommen = felder.get('aufgenommen', '')
+                quelle = felder.get('quelle', 'import') or 'import'
+                transkript_text = felder.get('transkript_text', '')
+                auto_transkribieren = felder.get('auto_transkribieren', '1') not in ('0', 'false', 'False')
+                if 'audio' in dateien:
+                    audio_pfad = dateien['audio']['pfad']
+                    audio_dateiname = dateien['audio']['dateiname']
+                if 'transkript' in dateien:
+                    transkript_dateiname = dateien['transkript']['dateiname']
+                    transkript_text = dateien['transkript']['pfad'].read_text(encoding='utf-8', errors='replace')
+            else:
+                if not 0 < laenge <= 20 * 1024 * 1024:
+                    raise ValueError('Ungültige Anfragegröße.')
+                data = json.loads(self.rfile.read(laenge))
+                titel = data.get('titel', '')
+                aufgenommen = data.get('aufgenommen', '')
+                quelle = data.get('quelle', 'import') or 'import'
+                transkript_text = data.get('transkript', '')
+                if isinstance(transkript_text, (dict, list)):
+                    transkript_text = json.dumps(transkript_text, ensure_ascii=False)
+                transkript_dateiname = data.get('transkript_dateiname', 'import.json' if isinstance(data.get('transkript'), (dict, list)) else 'import.txt')
+                auto_transkribieren = bool(data.get('auto_transkribieren', True))
+            vorhanden = {r['name'] for r in self.app.aufnahmen()}
+            ergebnis = self.app.importe.importieren(
+                titel=titel,
+                aufgenommen=aufgenommen,
+                quelle=quelle,
+                audio_pfad=audio_pfad,
+                audio_dateiname=audio_dateiname,
+                transkript_text=transkript_text,
+                transkript_dateiname=transkript_dateiname,
+                vorhanden=vorhanden,
+            )
+        # Erkannte Sprechernamen direkt als manuelle Zuordnung speichern.
+        for sid, sp_name in ergebnis.get('sprecher_namen', {}).items():
+            try:
+                self.app.stimmen.manuell_benennen(ergebnis['name'], sid, 'import', sp_name)
+            except ValueError:
+                pass
+        self.app.aufnahmen(neu=True)
+        # Bei reinem Audio-Import direkt Hörfassung und Transkription (ohne MossFormer2) anstoßen.
+        if ergebnis['hat_audio'] and ergebnis['audio_pfad']:
+            pfad = Path(ergebnis['audio_pfad'])
+            self.app.hoerfassungen.anfordern(pfad, prioritaet=0, bereinigt=False)
+            if auto_transkribieren and ergebnis['segmente'] == 0:
+                self.app.moss.setze_moss_aktiv(ergebnis['name'], False)
+                self.app.moss.roh_einreihen(ergebnis['name'], pfad, ergebnis.get('dauer'))
+        return self.antwort(201, {'importiert': ergebnis, 'aufnahme': self.app.detail(ergebnis['name'])})
+
     def do_POST(self):
         pfad, _ = self.route()
-        if pfad not in {'/api/lesefassung', '/api/moss', '/api/review', '/api/neutranskription', '/api/neu-lokal', '/api/text-zurueck', '/api/textblock', '/api/text', '/api/aufteilung', '/api/zusammenfassung', '/api/wortzeiten'}:
+        erlaubte = {
+            '/api/lesefassung', '/api/moss', '/api/moss-modus', '/api/review',
+            '/api/schnellzuordnung', '/api/neutranskription', '/api/neu-lokal',
+            '/api/text-zurueck', '/api/textblock', '/api/text', '/api/aufteilung',
+            '/api/zusammenfassung', '/api/wortzeiten',
+            '/api/honcho/config', '/api/honcho/test', '/api/honcho/sync',
+            '/api/import',
+        }
+        if pfad not in erlaubte:
             return self.antwort(404, {'error': 'Nicht gefunden.'})
-        token = self.headers.get('X-Review-Token', '')
-        # compare_digest wirft bei Nicht-ASCII-Strings TypeError statt False.
-        if not token.isascii() or not secrets.compare_digest(token, self.app.token):
+        if not self._token_pruefen(erlaubt_import_token=(pfad == '/api/import')):
             return self.antwort(403, {'error': 'Bitte die Seite neu laden.'})
         try:
+            if pfad == '/api/import':
+                return self._handle_import()
             laenge = int(self.headers.get('Content-Length', 0))
-            if not 0 < laenge <= (16000000 if pfad in {'/api/neu-lokal','/api/moss'} else 1000000):
+            if not 0 < laenge <= (16000000 if pfad in {'/api/neu-lokal', '/api/moss'} else 1000000):
                 raise ValueError('Ungültige Anfragegröße.')
             data = json.loads(self.rfile.read(laenge))
+            def detail_antwort(rec_name, extra=None):
+                if data.get('kompakt'):
+                    return self.app.detail_kompakt(rec_name, seite=int(data.get('seite') or 0), limit=int(data.get('limit') or 40), extra=extra)
+                res = self.app.detail(rec_name)
+                if extra:
+                    res = {**res, **extra}
+                return res
             if pfad == '/api/moss':
-                if data.get('aktion')=='holen':
-                    return self.antwort(200, {'jobs':self.app.moss.jobs(self.app.aufnahmen(),self.app.audio_pfad)})
-                self.app.moss.speichern(data,self.app.audio_pfad(data['name']))
-                return self.antwort(200, {'ok':True})
+                if data.get('aktion') == 'holen':
+                    return self.antwort(200, {'jobs': self.app.moss.jobs(self.app.aufnahmen(), self.app.audio_pfad)})
+                self.app.moss.speichern(data, self.app.audio_pfad(data['name']))
+                return self.antwort(200, {'ok': True})
+            if pfad == '/api/moss-modus':
+                self.app.moss_modus_setzen(
+                    data['aufnahme'],
+                    aktiv=bool(data.get('aktiv')),
+                    neu_transkribieren=data.get('neu_transkribieren', True),
+                    erzwingen=bool(data.get('erzwingen', False)),
+                )
+                return self.antwort(200, detail_antwort(data['aufnahme']))
+            if pfad == '/api/honcho/config':
+                return self.antwort(200, {'config': self.app.honcho.config_speichern(data)})
+            if pfad == '/api/honcho/test':
+                return self.antwort(200, self.app.honcho.verbindung_testen())
+            if pfad == '/api/honcho/sync':
+                def summary_fuer(d):
+                    return self.app.zusammenfassungen.lesen(d['name'], self.app.zusammenfassung_text(d))
+                if data.get('aufnahme') and data.get('sofort', True) and not data.get('aufnahmen'):
+                    d = self.app.detail(data['aufnahme'])
+                    res = self.app.honcho.aufnahme_synchronisieren(
+                        d, summary_fuer(d), erzwingen=bool(data.get('erzwingen', False)),
+                    )
+                    return self.antwort(200, res)
+                namen = data.get('aufnahmen') or ([data['aufnahme']] if data.get('aufnahme') else [])
+                status = self.app.honcho.starte_batch(
+                    namen, self.app.detail, summary_fuer, erzwingen=bool(data.get('erzwingen', False)),
+                )
+                return self.antwort(202, status)
+            if pfad == '/api/schnellzuordnung':
+                aktion = data.get('aktion', 'bestaetigen')
+                name, speaker = data['aufnahme'], data['sprecher']
+                eintrag = next((r for r in self.app.aufnahmen() if r['name'] == name), None)
+                if not eintrag:
+                    raise ValueError('Aufnahme nicht gefunden.')
+                p = self.app.quelle.json('stimmprofile', name + '.stimmen.json')
+                modell = p['modell']
+                sp_info = p.get('sprecher', {}).get(speaker)
+                if sp_info is None:
+                    d = self.app.detail(name)
+                    if not any(s['id'] == speaker for s in d['sprecher']):
+                        raise ValueError('Sprecher nicht gefunden.')
+                    sp_info = {}
+                if aktion == 'mehrere':
+                    self.app.stimmen.als_mehrere_markieren(name, speaker, modell)
+                    return self.antwort(200, {'ok': True, 'aktion': 'mehrere', 'aufnahme': name, 'sprecher': speaker})
+                if aktion == 'zurueck':
+                    if data.get('vorher_aktion') == 'mehrere':
+                        self.app.stimmen.mehrere_aufheben(name, speaker, modell)
+                    else:
+                        self.app.stimmen.entfernen(name, speaker, modell)
+                    return self.antwort(200, {'ok': True, 'aktion': 'zurueck', 'aufnahme': name, 'sprecher': speaker})
+                neuer_name = data.get('name')
+                gesperrt = self.app.stimmen.lernsperren(name, modell)
+                lernbar = bool(sp_info.get('vektor')) and speaker not in gesperrt
+                if not lernbar:
+                    self.app.stimmen.manuell_benennen(name, speaker, modell, neuer_name)
+                else:
+                    self.app.stimmen.bestaetigen(name, speaker, modell, neuer_name, sp_info['vektor'])
+                return self.antwort(200, {'ok': True, 'aktion': 'bestaetigen', 'aufnahme': name, 'sprecher': speaker, 'name': neuer_name.strip()})
             if pfad == '/api/neu-lokal':
-                if data.get('aktion')=='holen':
-                    return self.antwort(200, {'job':self.app.neu.lokal_uebernehmen()})
+                if data.get('aktion') == 'holen':
+                    return self.antwort(200, {'job': self.app.neu.lokal_uebernehmen()})
                 self.app.neu.lokal_ergebnis(data)
-                return self.antwort(200, {'ok':True})
+                return self.antwort(200, {'ok': True})
             if pfad == '/api/neutranskription':
                 return self.antwort(202, self.app.neu_alle())
             if pfad == '/api/wortzeiten':
@@ -648,12 +1289,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.antwort(202, self.app.wortzeiten.starten(name, self.app.audio_pfad(name)))
             if pfad == '/api/lesefassung':
                 d = self.app.detail(data['aufnahme'])
-                return self.antwort(202, {'lesefassung':self.app.lesefassungen.starten(d['name'],lesequelle(d))})
+                return self.antwort(202, {'lesefassung': self.app.lesefassungen.starten(d['name'], lesequelle(d))})
             if pfad == '/api/zusammenfassung':
                 d = self.app.detail(data['aufnahme'])
                 return self.antwort(200, {'zusammenfassung': self.app.zusammenfassungen.erstellen(d['name'], self.app.zusammenfassung_text(d))})
             if pfad == '/api/aufteilung':
-                return self.antwort(200, self.app.aufteilen(data))
+                self.app.aufteilen(data)
+                return self.antwort(200, detail_antwort(data['aufnahme']))
             if pfad == '/api/text-zurueck':
                 with self.app.lock:
                     undo = self.app.text_undo.get(data['token'])
@@ -663,7 +1305,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.app.stimmen.texte_speichern(undo['name'], undo['transkript'], undo['texte'], undo['erwartet'])
                 with self.app.lock:
                     self.app.text_undo.pop(data['token'], None)
-                return self.antwort(200, self.app.detail(undo['name']))
+                return self.antwort(200, detail_antwort(undo['name']))
             if pfad == '/api/textblock':
                 name = data['aufnahme']
                 # Prüfen und Speichern gegen denselben Snapshot (Fassung und Transkriptdatei).
@@ -674,17 +1316,15 @@ class Handler(BaseHTTPRequestHandler):
                         return self.antwort(409, {'error': 'Text oder Sprecher wurde inzwischen geändert. Bitte die Aufnahme neu öffnen.'})
                     texte = text_verteilen(block, data['text'], d['transkript'])
                     self.app.stimmen.texte_speichern(name, d['transkript_datei'], texte,
-                        {i:s['text'] for i,s in enumerate(d['transkript'])})
+                        {i: s['text'] for i, s in enumerate(d['transkript'])})
                 token = secrets.token_urlsafe(24)
                 with self.app.lock:
                     self.app.text_undo[token] = {'name': name, 'transkript': d['transkript_datei'],
-                        'texte': [(i, original, d['transkript'][i]['text']) for i,original,text in texte],
-                        'erwartet': {i:text for i,original,text in texte}}
+                        'texte': [(i, original, d['transkript'][i]['text']) for i, original, text in texte],
+                        'erwartet': {i: text for i, original, text in texte}}
                     while len(self.app.text_undo) > 100:
                         self.app.text_undo.pop(next(iter(self.app.text_undo)))
-                result = self.app.detail(name)
-                result['text_undo'] = token
-                return self.antwort(200, result)
+                return self.antwort(200, detail_antwort(name, extra={'text_undo': token}))
             if pfad == '/api/text':
                 name = data['aufnahme']
                 text = data['text']
@@ -698,11 +1338,11 @@ class Handler(BaseHTTPRequestHandler):
                     # `vorher` wird in derselben Schreibtransaktion geprüft (Konflikt -> 409).
                     self.app.stimmen.texte_speichern(name, d['transkript_datei'],
                         [(segment, d['transkript'][segment]['original'], text)], {segment: data.get('vorher')})
-                return self.antwort(200, self.app.detail(name))
+                return self.antwort(200, detail_antwort(name))
             name, speaker = data['aufnahme'], data['sprecher']
             # Niemals vom Browser angelieferte Vektoren als Referenzen übernehmen.
             d = self.app.detail(name)
-            sp = next((s for s in d['sprecher'] if s['id'] == speaker),None)
+            sp = next((s for s in d['sprecher'] if s['id'] == speaker), None)
             if not sp:
                 raise ValueError('Sprecher nicht gefunden.')
             neuer_name = data.get('name')
@@ -711,21 +1351,22 @@ class Handler(BaseHTTPRequestHandler):
                     and neuer_name.strip().casefold() != sp['name'].strip().casefold()):
                 # Bereits benannte Stimme: nur diesen Abschnitt umhängen, damit
                 # vorher bestätigte Abschnitte derselben Stimme ihren Namen behalten.
-                result = self.app.abschnitt_benennen(d, speaker, data['block'], neuer_name)
-                result['nur_abschnitt'] = True
-                return self.antwort(200, result)
+                self.app.abschnitt_benennen(d, speaker, data['block'], neuer_name)
+                return self.antwort(200, detail_antwort(name, extra={'nur_abschnitt': True}))
             if data.get('aktion') == 'entfernen':
                 self.app.stimmen.entfernen(name, speaker, d['modell'])
             elif not sp['lernbar']:
-                self.app.stimmen.manuell_benennen(name,speaker,d['modell'],data['name'])
+                self.app.stimmen.manuell_benennen(name, speaker, d['modell'], data['name'])
             else:
                 p = self.app.quelle.json('stimmprofile', name + '.stimmen.json')
                 self.app.stimmen.bestaetigen(name, speaker, d['modell'], data['name'], p['sprecher'][speaker]['vektor'])
-            self.antwort(200, self.app.detail(name))
+            self.antwort(200, detail_antwort(name))
         except Konflikt as e:
             self.antwort(409, {'error': str(e)})
         except (ValueError, KeyError, TypeError) as e:
             self.antwort(400, {'error': str(e)})
+        except RuntimeError as e:
+            self.antwort(502, {'error': str(e)})
         except Exception as e:
             self.log_error('%s', e)
             self.antwort(502, {'error': 'Speichern fehlgeschlagen. Bitte erneut versuchen.'})
@@ -743,11 +1384,13 @@ def main():
     args = ap.parse_args()
     lade_env()
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
+    server.daemon_threads = True
     prefix = args.base_path.rstrip('/')
     if prefix and (not prefix.startswith('/') or any(c not in '/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_' for c in prefix)):
         ap.error('Ungültiger URL-Präfix.')
     server.base_path = prefix
     server.app = Anwendung(Quelle(args.share, args.daten), Stimmen(args.db, args.referenzen))
+    server.app.moss.roh_starten()
     if args.daten:
         if env('MOSS', '0') != '1':
             if args.neu_alle:
@@ -756,8 +1399,11 @@ def main():
                 server.app.neu.starten()
         else:
             for r in server.app.aufnahmen():
-                server.app.moss.einreihen(r['name'],server.app.audio_pfad(r['name']),r.get('dauer') or 0)
+                if not r.get('hat_audio', True):
+                    continue
+                server.app.moss.einreihen(r['name'], server.app.audio_pfad(r['name']), r.get('dauer') or 0)
         threading.Thread(target=server.app.audio_automatisch, daemon=True, name='audio-alle').start()
+        threading.Thread(target=server.app.dashboard, daemon=True, name='dashboard-warmup').start()
     if args.daten and env('AUTO_WORTZEITEN', '1') == '1':
         threading.Thread(target=server.app.wortzeiten_automatisch, daemon=True, name='wortzeiten-alle').start()
     print(f'Stimmen prüfen: http://localhost:{args.port}', flush=True)
