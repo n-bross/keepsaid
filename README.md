@@ -377,3 +377,12 @@ Der Worker teilt die Sperre mit `worker_mac.py`, verarbeitet begrenzte Vier-Minu
 Stücke und lädt Ergebnisse mit echten Wortzeiten auf das NAS. Dateidauer, Quellversion
 und exklusive Arbeitsübernahme werden beim Upload geprüft. Bei leerer Warteschlange
 kann er auch einen durch Groq-Kontingent wartenden Auftrag übernehmen.
+
+### MossFormer2 pro Aufnahme deaktivieren, Schnellzuordnung, Lernverlauf, Honcho & Import
+
+- **Schnelleres Laden:** SQLite-Datenbanken nutzen WAL-Modus, das Dashboard lädt Review-Tabellen im Batch mit automatischer Cache-Invalidierung, `Quelle.json` cacht bis zu 4096 Dateien, Stimmvektoren werden im Speicher gecacht und `review_ui.html` liefert ETag/304 sowie HTTP/1.1 Keep-Alive.
+- **MossFormer2 abschalten:** Das Häkchen „MossFormer2“ im Player speichert den Zustand dauerhaft pro Aufnahme (`POST /api/moss-modus`). Beim Ausschalten wechselt Keepsaid auf das ungefilterte Original-Audio und erstellt das Transkript samt Wortzeiten ohne MossFormer2 neu (direkt per Groq oder lokal über `moss_worker.py`).
+- **Schnellzuordnung:** Über „Schnellzuordnung“ in der Seitenleiste erscheinen kurze, vorgeladene Stimmproben offener Sprecher mit Ähnlichkeitsvorschlägen, Tastenkürzeln (`Leertaste`, `1–9`, `Enter`, `M`, `S`), optionalem 1-Klick-Absenden und einem Knopf **„Mehrere Personen“**, der gemischte Cluster direkt aus der Warteschlange nimmt und für das Stimm-Lernen sperrt.
+- **Erkennungs-Verlauf:** Unter „Erkennung“ zeigt ein interaktiver SVG-Graph den chronologischen Walk-Forward-Verlauf (Top-1-Trefferquote, Auto-Erkennung, Stimmähnlichkeit, Fehlalarme) inklusive Auswertung pro Person und automatischer Trend-Einschätzung.
+- **Honcho.dev / Hermes-Anbindung:** Unter „Honcho“ lassen sich Workspace, API-Key (alternativ `HONCHO_API_KEY` in `.env` oder `~/.honcho/config.json`) und Sprecher-zu-Peer-Zuordnungen pflegen. Einzelne oder beliebig ausgewählte Aufnahmen werden als Sessions mit Sprecher-Nachrichten über die Honcho v3 API synchronisiert (`honcho_sync.py`).
+- **Import externer Audios & Transkripte:** Unter „Import“ (oder per `POST /api/import` mit `KEEPSAID_IMPORT_TOKEN`) lassen sich externe Meeting-Aufnahmen und Transkripte (JSON, SRT, VTT, TXT, MD) direkt in das beschreibbare State-Verzeichnis (`importe/`) aufnehmen — auch wenn das Haupt-Archiv nur lesbar eingebunden ist. Audios ohne Transkript werden automatisch ohne MossFormer2 transkribiert.

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from keepsaid_config import env
 from neu_mlx_worker import api, URL, log
-from mosslaeufe import REZEPT
+from mosslaeufe import REZEPT, ROH_REZEPT, ROH_ANBIETER
 from asr_abschnitte import abschnitt
 from titel import lade_env
 from wortzeiten import Wortzeiten, gueltige_woerter
@@ -83,7 +83,8 @@ def enhance(job):
 
 
 def transcribe(job):
-    audio=download(job,clean=True);folder=audio.parent
+    ist_roh = job['anbieter'] == ROH_ANBIETER
+    audio=download(job,clean=not ist_roh);folder=audio.parent
     checkpoint=folder/(job['anbieter']+'.json')
     duration=float(subprocess.check_output(['ffprobe','-v','error','-show_entries',
         'format=duration','-of','csv=p=0',str(audio)]))
@@ -107,8 +108,8 @@ def transcribe(job):
         log(job['anbieter'],job['name'],f'{min(start+240,duration):.0f}/{duration:.0f}s')
         part.unlink(missing_ok=True)
     result={'segments':state['segments'],'words':gueltige_woerter(state['words'],duration),
-            'duration':duration,'rezept':REZEPT,'anbieter':job['anbieter'],
-            'modell':MODEL if job['anbieter']=='macbook' else 'whisper-large-v3',
+            'duration':duration,'rezept':ROH_REZEPT if ist_roh else REZEPT,'anbieter':job['anbieter'],
+            'modell':MODEL if job['anbieter'] in ('macbook',ROH_ANBIETER) else 'whisper-large-v3',
             'erstellt':time.strftime('%Y-%m-%dT%H:%M:%S')}
     update(job,'bereit',ergebnis=result)
 
@@ -142,7 +143,9 @@ def main():
                     else:transcribe(job)
                 # Both transcripts are remote and durable; discard this recording's local cache.
                 # Der Auftrag ist schon als bereit veröffentlicht: Fehler hier nur loggen.
-                if job['anbieter'] in ('macbook','groq'):
+                if job['anbieter'] == ROH_ANBIETER:
+                    shutil.rmtree(WORK/job['basis'],ignore_errors=True)
+                elif job['anbieter'] in ('macbook','groq'):
                     try:
                         states=api('api/moss-fassung?'+urllib.parse.urlencode({'name':job['name'],'anbieter':'groq' if job['anbieter']=='macbook' else 'macbook'}))
                         if states['status']=='bereit':shutil.rmtree(WORK/job['basis'],ignore_errors=True)
