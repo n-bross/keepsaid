@@ -146,6 +146,48 @@ class KeepsaidErweiterungenTest(unittest.TestCase):
         self.assertEqual(self.stimmen.reviews('test', 'm')['s2'], 'Ben')
         self.assertEqual(json.loads(self.get('/api/schnellzuordnung')[2])['offen_gesamt'], 0)
 
+    def test_keine_person_unbekannt_und_umbenennen(self):
+        # Keine Person: verschwindet aus der Warteschlange, Detail kennt die Markierung
+        code, res = self.post('/api/schnellzuordnung', {'aktion': 'keine', 'aufnahme': 'test', 'sprecher': 's2'})
+        self.assertEqual((code, res['aktion']), (200, 'keine'))
+        self.assertEqual(json.loads(self.get('/api/schnellzuordnung')[2])['offen_gesamt'], 0)
+        sp = next(x for x in self.app.detail('test')['sprecher'] if x['id'] == 's2')
+        self.assertTrue(sp['keine_person'])
+        self.post('/api/schnellzuordnung', {'aktion': 'zurueck', 'vorher_aktion': 'keine', 'aufnahme': 'test', 'sprecher': 's2'})
+        self.assertEqual(json.loads(self.get('/api/schnellzuordnung')[2])['offen_gesamt'], 1)
+
+        # Unbekannte Person bekommt einen fortlaufenden Platzhalter
+        code, res = self.post('/api/schnellzuordnung', {'aktion': 'unbekannt', 'aufnahme': 'test', 'sprecher': 's2'})
+        self.assertEqual((code, res['name']), (200, 'Unbekannt 1'))
+        self.assertEqual(self.stimmen.naechster_unbekannt(), 'Unbekannt 2')
+
+        # Später einfallenden Namen überall setzen
+        code, res = self.post('/api/person-umbenennen', {'alt': 'Unbekannt 1', 'neu': 'Frau Berger'})
+        self.assertEqual((code, res['geaendert']), (200, 1))
+        self.assertEqual(self.stimmen.reviews('test', 'm')['s2'], 'Frau Berger')
+        self.assertNotIn('Unbekannt 1', self.stimmen.namen())
+        with self.assertRaises(urllib.error.HTTPError) as fehler:
+            self.post('/api/person-umbenennen', {'alt': 'Gibt es nicht', 'neu': 'X'})
+        self.assertEqual(fehler.exception.code, 400)
+
+    def test_suche_volltext_und_mcp(self):
+        import keepsaid_mcp
+        self.stimmen.manuell_benennen('test', 's1', 'm', 'Anna')
+        treffer = json.loads(self.get('/api/suche?q=personen+sprechen')[2])
+        self.assertEqual(treffer['gesamt'], 1)
+        self.assertIn('Anna', treffer['ergebnisse'][0]['personen'])
+        self.assertIn('Zwei Personen sprechen.', treffer['ergebnisse'][0]['treffer'][0])
+        self.assertEqual(json.loads(self.get('/api/suche?q=gibtsnicht')[2])['gesamt'], 0)
+        self.assertEqual(json.loads(self.get('/api/suche?q=sprechen&person=Bert')[2])['gesamt'], 0)
+        voll = json.loads(self.get('/api/volltext?name=test')[2])
+        self.assertIn('Anna, Unbekannte Person: Zwei Personen sprechen.', voll['text'])
+        self.assertEqual(json.loads(self.get('/api/personen')[2])['personen'][0]['name'], 'Anna')
+        with patch.object(keepsaid_mcp, 'BASIS', self.base + '/'):
+            antwort = keepsaid_mcp.antwort({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                                            'params': {'name': 'suchen', 'arguments': {'anfrage': 'sprechen'}}})
+        self.assertFalse(antwort['isError'])
+        self.assertIn('ID: test', antwort['content'][0]['text'])
+
     def test_ausschnitt_nutzt_moss_mp3_ohne_detail_aufruf(self):
         audio = self.root / 'audio/test.wav'
         # Fertige MossFormer2-MP3 anlegen

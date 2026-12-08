@@ -1,6 +1,7 @@
 """Bestätigte Sprecherbeispiele und konservative, modellgebundene Namensvorschläge."""
 import json
 import math
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -65,6 +66,9 @@ class Stimmen:
                 aufnahme TEXT, sprecher TEXT, modell TEXT,
                 aktualisiert TEXT DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (aufnahme,sprecher,modell))''')
+            # art: 'mehrere' = gemischter Cluster, 'keine' = keine Person (Geräusch, Fernseher, egal).
+            if 'art' not in {r[1] for r in db.execute('PRAGMA table_info(mehrere_personen)')}:
+                db.execute("ALTER TABLE mehrere_personen ADD COLUMN art TEXT NOT NULL DEFAULT 'mehrere'")
             db.execute('''CREATE TABLE IF NOT EXISTS erkennung_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 zeitpunkt TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -227,8 +231,10 @@ class Stimmen:
                        (aufnahme, sprecher, modell))
         self._invalidate()
 
-    def als_mehrere_markieren(self, aufnahme, sprecher, modell):
-        """Markiert einen Sprechercluster als gemischt (mehrere Personen) und sperrt den Abdruck."""
+    def als_mehrere_markieren(self, aufnahme, sprecher, modell, art='mehrere'):
+        """Markiert einen Cluster als gemischt bzw. als keine Person und sperrt den Abdruck."""
+        if art not in ('mehrere', 'keine'):
+            raise ValueError('Ungültige Markierung.')
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DELETE FROM beispiele WHERE aufnahme=? AND sprecher=? AND modell=?',
@@ -237,9 +243,9 @@ class Stimmen:
                        (aufnahme, sprecher, modell))
             db.execute('INSERT OR IGNORE INTO lernsperren VALUES (?,?,?)',
                        (aufnahme, sprecher, modell))
-            db.execute('''INSERT INTO mehrere_personen (aufnahme, sprecher, modell)
-                VALUES (?,?,?) ON CONFLICT(aufnahme, sprecher, modell) DO UPDATE SET
-                aktualisiert=CURRENT_TIMESTAMP''', (aufnahme, sprecher, modell))
+            db.execute('''INSERT INTO mehrere_personen (aufnahme, sprecher, modell, art)
+                VALUES (?,?,?,?) ON CONFLICT(aufnahme, sprecher, modell) DO UPDATE SET
+                aktualisiert=CURRENT_TIMESTAMP, art=excluded.art''', (aufnahme, sprecher, modell, art))
         self._invalidate()
 
     def mehrere_aufheben(self, aufnahme, sprecher, modell):
@@ -254,6 +260,36 @@ class Stimmen:
                 'SELECT sprecher FROM mehrere_personen WHERE aufnahme=? AND modell=?',
                 (aufnahme, modell),
             )}
+
+    def keine_personen(self, aufnahme, modell):
+        with self.db() as db:
+            return {r[0] for r in db.execute(
+                "SELECT sprecher FROM mehrere_personen WHERE aufnahme=? AND modell=? AND art='keine'",
+                (aufnahme, modell),
+            )}
+
+    def naechster_unbekannt(self):
+        """Platzhalter für eine erkennbare Person ohne bekannten Namen: "Unbekannt N"."""
+        belegt = {int(m.group(1)) for n in self.namen() if (m := re.fullmatch(r'Unbekannt (\d+)', n))}
+        return f'Unbekannt {next(i for i in range(1, len(belegt) + 2) if i not in belegt)}'
+
+    def umbenennen(self, alt, neu):
+        """Eine Person in allen Aufnahmen umbenennen (z.B. wenn der Name wieder einfällt)."""
+        alt = alt.strip() if isinstance(alt, str) else ''
+        neu = neu.strip() if isinstance(neu, str) else ''
+        if not alt or not 1 <= len(neu) <= 120:
+            raise ValueError('Bitte einen Namen mit 1–120 Zeichen eingeben.')
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            anzahl = 0
+            for tabelle in ('beispiele', 'manuelle_namen'):
+                anzahl += db.execute(f'UPDATE {tabelle} SET name=? WHERE name=?', (neu, alt)).rowcount
+            db.execute('UPDATE erkennung_log SET name=? WHERE name=?', (neu, alt))
+            db.execute('UPDATE erkennung_log SET top1_name=? WHERE top1_name=?', (neu, alt))
+        if not anzahl:
+            raise ValueError(f'„{alt}“ ist keiner Aufnahme zugeordnet.')
+        self._invalidate()
+        return anzahl
 
     def alle_mehrere_personen(self):
         out = {}

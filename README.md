@@ -386,3 +386,56 @@ kann er auch einen durch Groq-Kontingent wartenden Auftrag übernehmen.
 - **Erkennungs-Verlauf:** Unter „Erkennung“ zeigt ein interaktiver SVG-Graph den chronologischen Walk-Forward-Verlauf (Top-1-Trefferquote, Auto-Erkennung, Stimmähnlichkeit, Fehlalarme) inklusive Auswertung pro Person und automatischer Trend-Einschätzung.
 - **Honcho.dev / Hermes-Anbindung:** Unter „Honcho“ lassen sich Workspace, API-Key (alternativ `HONCHO_API_KEY` in `.env` oder `~/.honcho/config.json`) und Sprecher-zu-Peer-Zuordnungen pflegen. Einzelne oder beliebig ausgewählte Aufnahmen werden als Sessions mit Sprecher-Nachrichten über die Honcho v3 API synchronisiert (`honcho_sync.py`).
 - **Import externer Audios & Transkripte:** Unter „Import“ (oder per `POST /api/import` mit `KEEPSAID_IMPORT_TOKEN`) lassen sich externe Meeting-Aufnahmen und Transkripte (JSON, SRT, VTT, TXT, MD) direkt in das beschreibbare State-Verzeichnis (`importe/`) aufnehmen — auch wenn das Haupt-Archiv nur lesbar eingebunden ist. Audios ohne Transkript werden automatisch ohne MossFormer2 transkribiert.
+
+### Kategorien nach Ort und Uhrzeit
+
+Unter „Orte & Kategorien“ lassen sich Regeln anlegen, die Aufnahmen automatisch einer
+Kategorie zuordnen (z.B. „Therapie“). Eine Regel kann einen Ort (Koordinaten + Radius),
+Wochentage und ein Zeitfenster für den Aufnahmebeginn enthalten; alle angegebenen
+Bedingungen müssen passen. Bei mehreren Treffern gewinnt Ort+Zeit vor Ort vor Zeit.
+Regeln gelten sofort für alle Aufnahmen, auch rückwirkend. In einer Aufnahme kann die
+Kategorie über den Knopf unter dem Datum fest gesetzt werden; das hat immer Vorrang
+(„Automatisch“ nimmt es zurück). Die Kategorie erscheint in der Aufnahmeliste und ist
+über die Suche filterbar.
+
+Der Standort kommt aus Home Assistant (`KEEPSAID_HA_URL`, `KEEPSAID_HA_TOKEN`, optional
+`KEEPSAID_HA_ENTITY`). Der Review-Server gleicht alle 15 Minuten ab und speichert die
+Positionen dauerhaft in `review-state/kategorien.sqlite3`, weil Home Assistant seinen
+Verlauf standardmäßig nur 10 Tage aufhebt. Für eine Aufnahme zählt die letzte bekannte
+Position kurz nach Beginn, höchstens 12 Stunden alt. Ortsregeln wirken deshalb nur
+ab dem Zeitpunkt, ab dem Positionen vorliegen; für ältere Aufnahmen Zeitregeln oder die
+manuelle Zuordnung nutzen. Die iPhone-App braucht die Standortfreigabe „Immer“, sonst
+sendet sie nur bei geöffneter App (die Seite zeigt dann eine Warnung).
+„Diesen Ort merken“ in einer Aufnahme übernimmt deren Position in eine neue Regel,
+„Mein aktueller Standort“ im Regelformular die aktuelle Handy-Position.
+
+### Keine Person, unbekannte Personen und Umbenennen
+
+Im Namenseditor einer Stimme und in der Schnellzuordnung gibt es zwei zusätzliche Knöpfe:
+
+- **Keine Person** (Taste `K`): für Geräusche, Fernseher oder Stimmen, die nicht zugeordnet
+  werden sollen. Die Stimme verschwindet aus den offenen Prüfungen und wird nicht gelernt.
+  „Doch eine Person“ hebt das wieder auf.
+- **Unbekannte Person** (Taste `U`): die Person ist erkennbar, nur der Name fehlt. Sie bekommt
+  den Platzhalter „Unbekannt 1“, „Unbekannt 2“ … und wird wie ein normaler Name gelernt,
+  sodass weitere Aufnahmen derselben Stimme als „Unbekannt N“ vorgeschlagen werden.
+
+Ein Klick auf einen Namen oben in der Aufnahme benennt diese Person **in allen Aufnahmen**
+um (`POST /api/person-umbenennen`), z.B. „Unbekannt 1“ → „Frau Berger“. Die gelernten
+Stimmbeispiele bleiben dabei erhalten.
+
+### KI-Zugriff per MCP
+
+`keepsaid_mcp.py` ist ein MCP-Server (stdio, nur Python-Standardbibliothek, nur lesend), über den
+eine KI das Archiv durchsuchen kann. Werkzeuge: `suchen` (Volltext über korrigierte Transkripte,
+filterbar nach Kategorie, Person und Datum), `aufnahme_lesen` (ganzes Transkript mit Sprechern,
+Zeitmarken und Zusammenfassung), `aufnahmen_auflisten` und `personen`. Er nutzt die Review-API
+unter `KEEPSAID_REVIEW_URL` (`/api/suche`, `/api/volltext`, `/api/personen`).
+
+```bash
+claude mcp add keepsaid -- python3 /pfad/zu/keepsaid/keepsaid_mcp.py
+```
+
+Die erste Suche liest alle Transkripte einmal ein (einige Sekunden), danach kommen die
+Ergebnisse aus dem Zwischenspeicher. Hinweis: Die Lese-Endpunkte sind wie die übrige
+Review-Seite nur durch Tailscale geschützt.
