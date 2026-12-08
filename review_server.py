@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 from functools import lru_cache
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from keepsaid_config import env, DEFAULT_SHARE
 from hoerfassungen import Hoerfassungen
 from honcho_sync import HonchoSync
+from kategorien import Kategorien
 from import_ablage import ImportAblage, parse_multipart_stream, ENDUNGEN as IMPORT_ENDUNGEN
 from neutransk import Neutranskription
 from mosslaeufe import MossLaeufe
@@ -103,6 +105,7 @@ class Anwendung:
         self._dashboard_cache = None
         self._triage_cache = {}
         self._detail_cache = {}
+        self._volltext_cache = {}
         self._detail_lock = threading.Lock()
         self._html_cache = None
         self.text_undo = {}
@@ -115,6 +118,7 @@ class Anwendung:
         self.moss = MossLaeufe(stimmen.pfad.with_name("mosslaeufe.sqlite3"))
         self.honcho = HonchoSync(stimmen.pfad.with_name("honcho.sqlite3"))
         self.importe = ImportAblage(stimmen.pfad.parent / "importe")
+        self.kategorien = Kategorien(stimmen.pfad.with_name("kategorien.sqlite3"))
         if self.quelle.extra is None:
             self.quelle.extra = self.importe.ordner
 
@@ -306,6 +310,56 @@ class Anwendung:
             tuple(lokal_sigs),
         )
 
+    def volltext(self, eintrag):
+        """Korrigierter Text mit Sprechernamen für Suche/MCP; zwischengespeichert pro Fassung."""
+        name = eintrag['name']
+        sig = (self._dashboard_sig(), self._detail_sig(eintrag)[-1])
+        cached = self._volltext_cache.get(name)
+        if cached and cached[0] == sig:
+            return cached[1]
+        d = self.detail(name)
+        daten = {
+            'text': self.zusammenfassung_text(d),
+            'personen': sorted({s['name'] for s in d['sprecher'] if s.get('name')}, key=str.casefold),
+            'dauer': d.get('dauer'),
+        }
+        self._volltext_cache[name] = (sig, daten)
+        return daten
+
+    def suchen(self, anfrage, kategorie=None, person=None, von=None, bis=None, limit=20, treffer_je=5):
+        """Alle Suchwörter müssen in der Aufnahme vorkommen; liefert passende Zeilen mit Zeitmarke."""
+        woerter = [w for w in (anfrage or '').casefold().split() if w]
+        eintraege = self.kategorien.beschriften(self.aufnahmen())
+        if kategorie:
+            eintraege = [e for e in eintraege if (e.get('kategorie') or '').casefold() == kategorie.casefold()]
+        if von:
+            eintraege = [e for e in eintraege if (e.get('aufgenommen') or e['name'])[:10] >= von]
+        if bis:
+            eintraege = [e for e in eintraege if (e.get('aufgenommen') or e['name'])[:10] <= bis]
+
+        def pruefen(e):
+            try:
+                v = self.volltext(e)
+            except Exception:
+                return None
+            if person and not any(person.casefold() in p.casefold() for p in v['personen']):
+                return None
+            gesamt = (e.get('titel') or '').casefold() + '\n' + v['text'].casefold()
+            if not all(w in gesamt for w in woerter):
+                return None
+            zeilen = [z for z in v['text'].split('\n') if woerter and any(w in z.casefold() for w in woerter)]
+            zeilen.sort(key=lambda z: -sum(w in z.casefold() for w in woerter))
+            return {'name': e['name'], 'titel': e.get('titel'), 'aufgenommen': e.get('aufgenommen'),
+                    'kategorie': e.get('kategorie'), 'personen': v['personen'], 'dauer': v['dauer'],
+                    'treffer': [z[:400] for z in zeilen[:treffer_je]], 'trefferzahl': len(zeilen)}
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            ergebnisse = [r for r in pool.map(pruefen, eintraege) if r]
+        ergebnisse.sort(key=lambda r: r.get('aufgenommen') or r['name'], reverse=True)
+        if woerter:
+            ergebnisse.sort(key=lambda r: -r['trefferzahl'])
+        return {'gesamt': len(ergebnisse), 'ergebnisse': ergebnisse[:max(1, min(int(limit), 100))]}
+
     def detail(self, name):
         eintrag = next((x for x in self.aufnahmen() if x['name'] == name), None)
         if not eintrag:
@@ -320,6 +374,7 @@ class Anwendung:
         modell = profil['modell']
         reviews = self.stimmen.reviews(name, modell)
         mehrere = self.stimmen.mehrere_personen(name, modell)
+        keine = self.stimmen.keine_personen(name, modell)
         original = original_bereiche(text)
         basis = signatur(original)
         alle_aufteilungen = self.stimmen.aufteilungen(name, eintrag['transkript'], modell)
@@ -405,7 +460,7 @@ class Anwendung:
                 'sekunden': sum(s['end']-s['start'] for s in segmente),
                 'clips': sorted(segmente, key=lambda s: s['end']-s['start'], reverse=True)[:3],
                 'vorschlag': kandidaten[0] if kandidaten else None, 'vorschlaege': kandidaten,
-                'lernbar': lernbar, 'manuell': key in gesperrt, 'mehrere_personen': key in mehrere, 'benennbar': True,
+                'lernbar': lernbar, 'manuell': key in gesperrt, 'mehrere_personen': key in mehrere, 'keine_person': key in keine, 'benennbar': True,
                 'text': [s for s in segmente_text if any(b['speaker'] == key for b in s['bereiche'])][:4]})
         dauer = wortdaten['duration'] if wortdaten else (eintrag.get('dauer') or text.get('audio_sekunden'))
         if not isinstance(dauer, (int, float)) or not math.isfinite(dauer) or dauer <= 0:
@@ -976,7 +1031,35 @@ class Handler(BaseHTTPRequestHandler):
                     daten = db.serialize()
                 self.antwort(200, daten, 'application/vnd.sqlite3')
             elif pfad == '/api/aufnahmen':
-                self.antwort(200, {'aufnahmen': self.app.aufnahmen(q.get('neu') == ['1']), 'token': self.app.token})
+                aufnahmen = self.app.kategorien.beschriften(self.app.aufnahmen(q.get('neu') == ['1']))
+                self.antwort(200, {'aufnahmen': aufnahmen, 'token': self.app.token})
+            elif pfad == '/api/suche':
+                g = lambda k: (q.get(k) or [''])[0].strip() or None
+                self.antwort(200, self.app.suchen(g('q'), kategorie=g('kategorie'), person=g('person'),
+                                                  von=g('von'), bis=g('bis'), limit=int(g('limit') or 20)))
+            elif pfad == '/api/volltext':
+                name = q['name'][0]
+                eintrag = next((r for r in self.app.kategorien.beschriften(self.app.aufnahmen()) if r['name'] == name), None)
+                if not eintrag:
+                    raise ValueError('Aufnahme nicht gefunden.')
+                v = self.app.volltext(eintrag)
+                self.antwort(200, {**v, 'name': name, 'titel': eintrag.get('titel'), 'aufgenommen': eintrag.get('aufgenommen'),
+                                   'kategorie': eintrag.get('kategorie'),
+                                   'zusammenfassung': (self.app.zusammenfassungen.lesen(name, v['text']) or {}).get('text')})
+            elif pfad == '/api/personen':
+                personen = {}
+                for (aufnahme, _), namen in self.app.stimmen.alle_reviews().items():
+                    for n in set(namen.values()):
+                        personen.setdefault(n, set()).add(aufnahme)
+                self.antwort(200, {'personen': [{'name': n, 'aufnahmen': sorted(a, reverse=True)}
+                                                for n, a in sorted(personen.items(), key=lambda x: (-len(x[1]), x[0].casefold()))]})
+            elif pfad == '/api/orte':
+                self.antwort(200, self.app.kategorien.uebersicht(self.app.aufnahmen()))
+            elif pfad == '/api/standort-jetzt':
+                try:
+                    self.antwort(200, self.app.kategorien.jetzt())
+                except (OSError, urllib.error.URLError) as e:
+                    self.antwort(400, {'error': f'Home Assistant nicht erreichbar ({e}).'})
             elif pfad == '/api/wortzeiten':
                 name = q['name'][0]
                 pfad_audio = self.app.audio_pfad(name)
@@ -1195,7 +1278,7 @@ class Handler(BaseHTTPRequestHandler):
             '/api/text-zurueck', '/api/textblock', '/api/text', '/api/aufteilung',
             '/api/zusammenfassung', '/api/wortzeiten',
             '/api/honcho/config', '/api/honcho/test', '/api/honcho/sync',
-            '/api/import',
+            '/api/import', '/api/person-umbenennen', '/api/regel', '/api/regel-loeschen', '/api/kategorie', '/api/ha-sync',
         }
         if pfad not in erlaubte:
             return self.antwort(404, {'error': 'Nicht gefunden.'})
@@ -1215,6 +1298,24 @@ class Handler(BaseHTTPRequestHandler):
                 if extra:
                     res = {**res, **extra}
                 return res
+            if pfad in {'/api/regel', '/api/regel-loeschen', '/api/ha-sync'}:
+                if pfad == '/api/regel':
+                    self.app.kategorien.regel_speichern(data)
+                elif pfad == '/api/regel-loeschen':
+                    self.app.kategorien.regel_loeschen(data['id'])
+                else:
+                    try:
+                        self.app.kategorien.ha_sync()
+                    except (OSError, urllib.error.URLError) as e:
+                        raise ValueError(f'Home Assistant nicht erreichbar ({e}).')
+                return self.antwort(200, self.app.kategorien.uebersicht(self.app.aufnahmen()))
+            if pfad == '/api/kategorie':
+                name = data['aufnahme']
+                eintrag = next((r for r in self.app.aufnahmen() if r['name'] == name), None)
+                if not eintrag:
+                    raise ValueError('Aufnahme nicht gefunden.')
+                self.app.kategorien.setzen(name, data.get('kategorie'))
+                return self.antwort(200, self.app.kategorien.beschriften([eintrag])[0])
             if pfad == '/api/moss':
                 if data.get('aktion') == 'holen':
                     return self.antwort(200, {'jobs': self.app.moss.jobs(self.app.aufnahmen(), self.app.audio_pfad)})
@@ -1260,16 +1361,16 @@ class Handler(BaseHTTPRequestHandler):
                     if not any(s['id'] == speaker for s in d['sprecher']):
                         raise ValueError('Sprecher nicht gefunden.')
                     sp_info = {}
-                if aktion == 'mehrere':
-                    self.app.stimmen.als_mehrere_markieren(name, speaker, modell)
-                    return self.antwort(200, {'ok': True, 'aktion': 'mehrere', 'aufnahme': name, 'sprecher': speaker})
+                if aktion in ('mehrere', 'keine'):
+                    self.app.stimmen.als_mehrere_markieren(name, speaker, modell, art=aktion)
+                    return self.antwort(200, {'ok': True, 'aktion': aktion, 'aufnahme': name, 'sprecher': speaker})
                 if aktion == 'zurueck':
-                    if data.get('vorher_aktion') == 'mehrere':
+                    if data.get('vorher_aktion') in ('mehrere', 'keine'):
                         self.app.stimmen.mehrere_aufheben(name, speaker, modell)
                     else:
                         self.app.stimmen.entfernen(name, speaker, modell)
                     return self.antwort(200, {'ok': True, 'aktion': 'zurueck', 'aufnahme': name, 'sprecher': speaker})
-                neuer_name = data.get('name')
+                neuer_name = self.app.stimmen.naechster_unbekannt() if aktion == 'unbekannt' else data.get('name')
                 gesperrt = self.app.stimmen.lernsperren(name, modell)
                 lernbar = bool(sp_info.get('vektor')) and speaker not in gesperrt
                 if not lernbar:
@@ -1277,6 +1378,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.app.stimmen.bestaetigen(name, speaker, modell, neuer_name, sp_info['vektor'])
                 return self.antwort(200, {'ok': True, 'aktion': 'bestaetigen', 'aufnahme': name, 'sprecher': speaker, 'name': neuer_name.strip()})
+            if pfad == '/api/person-umbenennen':
+                anzahl = self.app.stimmen.umbenennen(data.get('alt'), data.get('neu'))
+                return self.antwort(200, {'ok': True, 'geaendert': anzahl, 'namen': self.app.stimmen.namen()})
             if pfad == '/api/neu-lokal':
                 if data.get('aktion') == 'holen':
                     return self.antwort(200, {'job': self.app.neu.lokal_uebernehmen()})
@@ -1345,6 +1449,16 @@ class Handler(BaseHTTPRequestHandler):
             sp = next((s for s in d['sprecher'] if s['id'] == speaker), None)
             if not sp:
                 raise ValueError('Sprecher nicht gefunden.')
+            aktion = data.get('aktion')
+            if aktion == 'keine':
+                self.app.stimmen.als_mehrere_markieren(name, speaker, d['modell'], art='keine')
+                return self.antwort(200, detail_antwort(name))
+            if aktion == 'keine_aufheben':
+                self.app.stimmen.mehrere_aufheben(name, speaker, d['modell'])
+                return self.antwort(200, detail_antwort(name))
+            if aktion == 'unbekannt':
+                data['name'] = self.app.stimmen.naechster_unbekannt()
+                data['block'] = None  # gilt für die ganze Stimme
             neuer_name = data.get('name')
             if (data.get('aktion') != 'entfernen' and data.get('block') is not None and sp['name']
                     and isinstance(neuer_name, str) and neuer_name.strip()
@@ -1391,6 +1505,8 @@ def main():
     server.base_path = prefix
     server.app = Anwendung(Quelle(args.share, args.daten), Stimmen(args.db, args.referenzen))
     server.app.moss.roh_starten()
+    if server.app.kategorien.ha.konfiguriert:
+        threading.Thread(target=server.app.kategorien.sync_schleife, daemon=True, name='ha-standorte').start()
     if args.daten:
         if env('MOSS', '0') != '1':
             if args.neu_alle:
