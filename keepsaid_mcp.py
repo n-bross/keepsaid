@@ -115,10 +115,21 @@ def werkzeug(name, a):
     raise ValueError(f'Unbekanntes Werkzeug: {name}')
 
 
+class UngueltigeParameter(ValueError):
+    pass
+
+
+def parameter(nachricht):
+    p = nachricht.get('params') or {}
+    if not isinstance(p, dict):
+        raise UngueltigeParameter('params muss ein Objekt sein')
+    return p
+
+
 def antwort(nachricht):
     methode, mid = nachricht.get('method'), nachricht.get('id')
     if methode == 'initialize':
-        version = (nachricht.get('params') or {}).get('protocolVersion') or '2025-06-18'
+        version = parameter(nachricht).get('protocolVersion') or '2025-06-18'
         return {'protocolVersion': version, 'capabilities': {'tools': {}},
                 'serverInfo': {'name': 'keepsaid', 'version': '1.0'},
                 'instructions': 'Persönliches Audioarchiv (transkribierte Gespräche, Therapie, Meetings). '
@@ -126,7 +137,7 @@ def antwort(nachricht):
     if methode == 'tools/list':
         return {'tools': TOOLS}
     if methode == 'tools/call':
-        p = nachricht.get('params') or {}
+        p = parameter(nachricht)
         try:
             text, fehler = werkzeug(p.get('name'), p.get('arguments') or {}), False
         except Exception as e:
@@ -147,14 +158,22 @@ def main():
             nachricht = json.loads(zeile)
         except ValueError:
             continue
-        mid = nachricht.get('id')
-        try:
-            ergebnis = antwort(nachricht)
-            if mid is None:
-                continue
-            aus = {'jsonrpc': '2.0', 'id': mid, 'result': ergebnis}
-        except LookupError as e:
-            aus = {'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': f'Methode unbekannt: {e}'}}
+        if not isinstance(nachricht, dict):
+            fehler = {'code': -32600, 'message': 'Ungültige Anfrage: JSON-Objekt erwartet'}
+            aus = {'jsonrpc': '2.0', 'id': None, 'error': fehler}
+        else:
+            mid = nachricht.get('id')
+            try:
+                ergebnis = antwort(nachricht)
+                if mid is None:
+                    continue
+                aus = {'jsonrpc': '2.0', 'id': mid, 'result': ergebnis}
+            except LookupError as e:
+                aus = {'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': f'Methode unbekannt: {e}'}}
+            except UngueltigeParameter as e:
+                if mid is None:
+                    continue
+                aus = {'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32602, 'message': f'Ungültige Parameter: {e}'}}
         sys.stdout.write(json.dumps(aus, ensure_ascii=False) + '\n')
         sys.stdout.flush()
 

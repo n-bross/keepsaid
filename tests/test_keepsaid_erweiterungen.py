@@ -188,6 +188,22 @@ class KeepsaidErweiterungenTest(unittest.TestCase):
         self.assertFalse(antwort['isError'])
         self.assertIn('ID: test', antwort['content'][0]['text'])
 
+    def test_mcp_ungueltige_nachrichten_beenden_server_nicht(self):
+        import keepsaid_mcp
+        zeilen = ['null', '[1, 2]', '"text"',
+                  json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': [1]}),
+                  json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': 'x'}),
+                  json.dumps({'jsonrpc': '2.0', 'method': 'initialize', 'params': 5}),
+                  json.dumps({'jsonrpc': '2.0', 'id': 3, 'method': 'ping'})]
+        aus = io.StringIO()
+        with patch('sys.stdin', io.StringIO('\n'.join(zeilen) + '\n')), patch('sys.stdout', aus):
+            keepsaid_mcp.main()
+        antworten = [json.loads(z) for z in aus.getvalue().splitlines()]
+        self.assertEqual([a['error']['code'] for a in antworten[:3]], [-32600] * 3)
+        self.assertEqual([(a['id'], a['error']['code']) for a in antworten[3:5]], [(1, -32602), (2, -32602)])
+        self.assertEqual(antworten[5], {'jsonrpc': '2.0', 'id': 3, 'result': {}})
+        self.assertEqual(len(antworten), 6)
+
     def test_ausschnitt_nutzt_moss_mp3_ohne_detail_aufruf(self):
         audio = self.root / 'audio/test.wav'
         # Fertige MossFormer2-MP3 anlegen
