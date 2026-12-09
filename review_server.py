@@ -8,9 +8,12 @@ import math
 import os
 import re
 import secrets
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 from functools import lru_cache
 import urllib.error
 import urllib.parse
@@ -32,7 +35,7 @@ from wortzeiten import Wortzeiten, zuordnen, gueltige_woerter
 from zusammenfassung import Zusammenfassungen
 from lesefassung import Lesefassungen, quelle as lesequelle
 from stimmen import Stimmen, Konflikt
-from titel import Titel, brauchbarer_titel, lade_env
+from titel import Titel, brauchbarer_titel, lade_env, titel_aus_zusammenfassung
 from aufteilung import BereichIndex, original_bereiche, signatur, anwenden, text_bereiche, zeitwert, mit_unbekannten_bereichen
 
 BASIS = Path(__file__).resolve().parent
@@ -144,7 +147,7 @@ class Anwendung:
                 # Erst lokal aufbauen; ein fehlgeschlagener Neuaufbau lässt den alten Index gelten.
                 index = {}
                 metadaten = set(audio)
-                titel_cache = self.titel.alle()
+                titel_cache = self.titel.eintraege()
                 for f in sorted(profile, reverse=True):
                     if not f.endswith('.stimmen.json'):
                         continue
@@ -169,22 +172,7 @@ class Anwendung:
                             daten = self.quelle.json('audio', name + '.json')
                         except (OSError, ValueError):
                             pass
-                    titel = daten.get('title')
-                    if not brauchbarer_titel(titel):
-                        titel = titel_cache.get(name)
-                    if not titel:
-                        try:
-                            transkript = self.quelle.json('transkripte', eintrag['transkript'])
-                            kandidat = transkript.get('titel')
-                            if brauchbarer_titel(kandidat):
-                                titel = kandidat
-                        except (OSError, ValueError):
-                            pass
-                    # Bereits aussagekräftige Dateinamen bleiben auch ohne Metadaten lesbar.
-                    if not titel:
-                        rest = name.split('_', 2)[-1]
-                        if brauchbarer_titel(rest):
-                            titel = rest.replace('-', ' ').replace('_', ' ')
+                    titel, titel_quelle = self._titel_aufloesen(eintrag, daten=daten, titel_cache=titel_cache)
                     dauer = daten.get('audio_duration')  # Soundcore-Metadaten: Millisekunden.
                     dauer = dauer / 1000 if isinstance(dauer, (int, float)) and math.isfinite(dauer) and dauer > 0 else None
                     if dauer is None and eintrag.get('audio'):
@@ -199,7 +187,8 @@ class Anwendung:
                             except (OSError, ValueError, subprocess.SubprocessError):
                                 dauer = None
                     eintrag.update(
-                        titel=titel or 'Noch kein KI-Titel',
+                        titel=titel,
+                        titel_quelle=titel_quelle,
                         aufgenommen=daten.get('recorded_at'),
                         dauer=dauer,
                         quelle=daten.get('source'),
@@ -211,10 +200,12 @@ class Anwendung:
                 self._dashboard_cache = None
             # Neue Titel aus dem Worker/Import werden ohne erneuten Share-Abruf sichtbar.
             if any(e['titel'] == 'Noch kein KI-Titel' for e in self.index.values()):
-                cache = self.titel.alle()
+                cache = self.titel.eintraege()
                 for eintrag in self.index.values():
                     if eintrag['titel'] == 'Noch kein KI-Titel' and eintrag['name'] in cache:
-                        eintrag['titel'] = cache[eintrag['name']]
+                        info = cache[eintrag['name']]
+                        eintrag['titel'] = info['titel']
+                        eintrag['titel_quelle'] = info['quelle']
             return list(self.index.values())
 
     def _lokaler_audiopfad(self, datei):
@@ -468,7 +459,7 @@ class Anwendung:
         if not isinstance(dauer, (int, float)) or not math.isfinite(dauer) or dauer <= 0:
             dauer = max([s['end'] for s in bereiche] + [s['end'] for s in segmente_text] + [0])
         honcho_info = self.honcho.alle_stati().get(name)
-        result = {'name': name, 'titel': eintrag['titel'], 'aufgenommen': eintrag['aufgenommen'],
+        result = {'name': name, 'titel': eintrag['titel'], 'titel_quelle': eintrag.get('titel_quelle', 'datei'), 'aufgenommen': eintrag['aufgenommen'],
                 'quelle': eintrag.get('quelle'), 'hat_audio': hat_audio,
                 'transkript_datei': eintrag['transkript'],
                 'modell': modell, 'sprecher': sprecher, 'namen': self.stimmen.namen(),
@@ -1033,6 +1024,228 @@ class Anwendung:
         self._html_cache = ((sig, prefix), raw, etag)
         return raw, etag
 
+    def _titel_aufloesen(self, eintrag, daten=None, titel_cache=None):
+        """Titel und Quelle nach Rangfolge bestimmen: manuell > soundcore > titel.sqlite3 > Transkript > Dateiname."""
+        name = eintrag['name']
+        if titel_cache is None:
+            titel_cache = self.titel.eintraege()
+        if daten is None:
+            daten = {}
+            try:
+                daten = self.quelle.json('audio', name + '.json')
+            except (OSError, ValueError):
+                pass
+        gespeichert = titel_cache.get(name)
+        if gespeichert and gespeichert.get('quelle') == 'manuell' and gespeichert.get('titel'):
+            return gespeichert['titel'], 'manuell'
+        if brauchbarer_titel(daten.get('title')):
+            return daten['title'], 'soundcore'
+        if gespeichert and gespeichert.get('titel'):
+            return gespeichert['titel'], gespeichert.get('quelle') or 'ki'
+        try:
+            transkript = self.quelle.json('transkripte', eintrag['transkript'])
+            kandidat = transkript.get('titel')
+            if brauchbarer_titel(kandidat):
+                return kandidat, 'ki'
+        except (OSError, ValueError):
+            pass
+        # Bereits aussagekräftige Dateinamen bleiben auch ohne Metadaten lesbar.
+        rest = name.split('_', 2)[-1]
+        if brauchbarer_titel(rest):
+            return rest.replace('-', ' ').replace('_', ' '), 'datei'
+        return 'Noch kein KI-Titel', 'datei'
+
+    def titel_setzen(self, name, titel):
+        """Manuellen Titel setzen (nicht leer) oder entfernen (leer → zurück auf automatisch)."""
+        eintrag = next((r for r in self.aufnahmen() if r['name'] == name), None)
+        if not eintrag:
+            raise ValueError('Aufnahme nicht gefunden.')
+        if titel is not None and not isinstance(titel, str):
+            raise ValueError('Bitte einen Titel mit 1–150 Zeichen eingeben.')
+        bereinigt = titel.strip() if isinstance(titel, str) else ''
+        if bereinigt:
+            neuer_titel = self.titel.manuell_setzen(name, bereinigt)
+            neue_quelle = 'manuell'
+        else:
+            self.titel.manuell_entfernen(name)
+            neuer_titel, neue_quelle = self._titel_aufloesen(eintrag)
+        with self.lock:
+            if self.index is not None and name in self.index:
+                self.index[name]['titel'] = neuer_titel
+                self.index[name]['titel_quelle'] = neue_quelle
+            self._index_version += 1
+            self._dashboard_cache = None
+        with self._detail_lock:
+            self._detail_cache.pop(name, None)
+        self._volltext_cache.pop(name, None)
+        return {'ok': True, 'titel': neuer_titel, 'titel_quelle': neue_quelle}
+
+    def zusammenfassen_und_benennen(self, name, dry_run=False):
+        """Fehlende Zusammenfassung erstellen und daraus ggf. den Titel ableiten."""
+        d = self.detail(name)
+        hat_text = any((s.get('text') or '').strip() for s in d.get('transkript', []))
+        text = self.zusammenfassung_text(d) if hat_text else ''
+        if not text.strip():
+            return {
+                'name': name,
+                'zusammenfassung': 'uebersprungen',
+                'titel': 'uebersprungen',
+                'neuer_titel': None,
+            }
+        vorhanden = self.zusammenfassungen.lesen(name, text)
+        if vorhanden is None:
+            zusammenfassung_status = 'neu'
+            if dry_run:
+                zusammenfassung_text = None
+            else:
+                erstellt = self.zusammenfassungen.erstellen(name, text)
+                zusammenfassung_text = erstellt['text']
+        else:
+            zusammenfassung_status = 'vorhanden'
+            zusammenfassung_text = vorhanden['text']
+
+        eintrag_titel = self.titel.eintraege().get(name)
+        gesperrt = (
+            d.get('titel_quelle') in ('manuell', 'soundcore')
+            or bool(eintrag_titel and eintrag_titel.get('quelle') == 'manuell')
+        )
+        neuer_titel = None
+        if gesperrt:
+            titel_status = 'gesperrt'
+        elif dry_run:
+            if zusammenfassung_status == 'neu':
+                titel_status = 'neu'
+            else:
+                basis = hashlib.sha256((zusammenfassung_text or '').encode()).hexdigest()
+                if (eintrag_titel and eintrag_titel.get('quelle') == 'zusammenfassung'
+                        and eintrag_titel.get('basis') == basis):
+                    titel_status = 'aktuell'
+                else:
+                    titel_status = 'neu'
+        else:
+            if not (zusammenfassung_text or '').strip():
+                titel_status = 'uebersprungen'
+            else:
+                basis = hashlib.sha256(zusammenfassung_text.encode()).hexdigest()
+                if (eintrag_titel and eintrag_titel.get('quelle') == 'zusammenfassung'
+                        and eintrag_titel.get('basis') == basis):
+                    titel_status = 'aktuell'
+                else:
+                    lade_env()
+                    api_key = os.environ.get('GROQ_API_KEY')
+                    if not api_key:
+                        raise ValueError('Groq-API-Schlüssel fehlt.')
+                    kandidat = titel_aus_zusammenfassung(zusammenfassung_text, api_key)
+                    if self.titel.automatisch_setzen(name, kandidat, quelle='zusammenfassung', basis=basis):
+                        with self.lock:
+                            if self.index is not None and name in self.index:
+                                self.index[name]['titel'] = kandidat
+                                self.index[name]['titel_quelle'] = 'zusammenfassung'
+                            self._index_version += 1
+                            self._dashboard_cache = None
+                        with self._detail_lock:
+                            self._detail_cache.pop(name, None)
+                        self._volltext_cache.pop(name, None)
+                        titel_status = 'neu'
+                        neuer_titel = kandidat
+                    else:
+                        titel_status = 'gesperrt'
+        return {
+            'name': name,
+            'zusammenfassung': zusammenfassung_status,
+            'titel': titel_status,
+            'neuer_titel': neuer_titel,
+        }
+
+    def nachholen(self, limit=None, dry_run=False, pause=2.0, stop=None, fortschritt=None):
+        """Idempotenter Backfill über alle Aufnahmen (neueste zuerst)."""
+        eintraege = sorted(
+            self.aufnahmen(),
+            key=lambda r: r.get('aufgenommen') or r['name'],
+            reverse=True,
+        )
+        verarbeitet = 0
+        uebersprungen = 0
+        fehler = 0
+        fehler_in_folge = 0
+        details = []
+        braucht_pause = False
+
+        for eintrag in eintraege:
+            if stop and stop.is_set():
+                break
+            if limit is not None and verarbeitet >= limit:
+                break
+            if braucht_pause and pause and pause > 0 and not dry_run:
+                if stop:
+                    if stop.wait(pause):
+                        break
+                else:
+                    time.sleep(pause)
+                braucht_pause = False
+            name = eintrag['name']
+            try:
+                res = self.zusammenfassen_und_benennen(name, dry_run=dry_run)
+            except Exception as exc:
+                fehler += 1
+                fehler_in_folge += 1
+                eintrag_fehler = {
+                    'name': name,
+                    'zusammenfassung': 'fehler',
+                    'titel': 'fehler',
+                    'neuer_titel': None,
+                    'fehler': str(exc),
+                }
+                details.append(eintrag_fehler)
+                print(f'Auto-Zusammenfassung {name}: {exc}', file=sys.stderr, flush=True)
+                if fortschritt:
+                    fortschritt(eintrag_fehler)
+                if fehler_in_folge >= 5:
+                    print('Auto-Zusammenfassung: 5 Fehler in Folge, breche ab.', file=sys.stderr, flush=True)
+                    break
+                braucht_pause = True
+                continue
+            details.append(res)
+            if fortschritt:
+                fortschritt(res)
+            if res['zusammenfassung'] == 'neu' or res['titel'] == 'neu':
+                verarbeitet += 1
+                fehler_in_folge = 0
+                braucht_pause = True
+            else:
+                uebersprungen += 1
+
+        return {
+            'verarbeitet': verarbeitet,
+            'uebersprungen': uebersprungen,
+            'fehler': fehler,
+            'details': details,
+        }
+
+    def zusammenfassungen_automatisch(self, stop=None):
+        """Hintergrundschleife: fasst neue Aufnahmen regelmäßig zusammen und benennt sie."""
+        if not self.quelle.lokal:
+            return
+        while not (stop and stop.is_set()):
+            try:
+                lade_env()
+                if os.environ.get('GROQ_API_KEY'):
+                    self.aufnahmen(neu=True)
+                    self.nachholen(stop=stop)
+            except Exception as exc:
+                print(f'Auto-Zusammenfassung: {exc}', file=sys.stderr, flush=True)
+            roh = env('AUTO_ZUSAMMENFASSUNG_MINUTEN') or os.environ.get('AUTO_ZUSAMMENFASSUNG_MINUTEN') or '15'
+            try:
+                minuten = max(1.0, float(roh))
+            except (TypeError, ValueError):
+                minuten = 15.0
+            intervall = minuten * 60.0
+            if stop:
+                if stop.wait(intervall):
+                    break
+            else:
+                time.sleep(intervall)
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -1366,7 +1579,7 @@ class Handler(BaseHTTPRequestHandler):
             '/api/lesefassung', '/api/moss', '/api/moss-modus', '/api/review',
             '/api/schnellzuordnung', '/api/neutranskription', '/api/neu-lokal',
             '/api/text-zurueck', '/api/textblock', '/api/text', '/api/aufteilung',
-            '/api/zusammenfassung', '/api/wortzeiten',
+            '/api/zusammenfassung', '/api/titel', '/api/wortzeiten',
             '/api/honcho/config', '/api/honcho/test', '/api/honcho/sync',
             '/api/import', '/api/person-umbenennen', '/api/regel', '/api/regel-loeschen', '/api/kategorie', '/api/ha-sync',
         }
@@ -1488,6 +1701,8 @@ class Handler(BaseHTTPRequestHandler):
             if pfad == '/api/zusammenfassung':
                 d = self.app.detail(data['aufnahme'])
                 return self.antwort(200, {'zusammenfassung': self.app.zusammenfassungen.erstellen(d['name'], self.app.zusammenfassung_text(d))})
+            if pfad == '/api/titel':
+                return self.antwort(200, self.app.titel_setzen(data['aufnahme'], data.get('titel')))
             if pfad == '/api/aufteilung':
                 self.app.aufteilen(data)
                 return self.antwort(200, detail_antwort(data['aufnahme']))
@@ -1586,8 +1801,52 @@ def main():
     ap.add_argument('--daten', help='Lokales Verzeichnis mit audio/, transkripte/, stimmprofile/ statt Share')
     ap.add_argument('--db', help='Alternative SQLite-Datei')
     ap.add_argument('--neu-alle', action='store_true', help='Alle Aufnahmen mit Rauschfilter neu transkribieren, kurze zuerst')
+    ap.add_argument('--nachholen', action='store_true', help='Fehlende Zusammenfassungen und Titel nachholen und beenden')
+    ap.add_argument('--dry-run', action='store_true', help='Nur anzeigen, was --nachholen verarbeiten würde (ohne API-Aufrufe)')
+    ap.add_argument('--limit', type=int, default=None, help='Maximale Anzahl zu verarbeitender Aufnahmen bei --nachholen')
+    ap.add_argument('--pause', type=float, default=2.0, help='Pause in Sekunden zwischen API-Aufrufen bei --nachholen (Standard: 2.0)')
     args = ap.parse_args()
     lade_env()
+    if args.nachholen:
+        app = Anwendung(Quelle(args.share, args.daten), Stimmen(args.db, args.referenzen))
+        stop = threading.Event()
+        alter_handler = None
+        ist_hauptthread = threading.current_thread() is threading.main_thread()
+        if ist_hauptthread:
+            def _abbrechen(_sig, _frame):
+                if stop.is_set():
+                    raise KeyboardInterrupt
+                stop.set()
+                print('\nAbbruch angefordert – stoppe nach aktuellem Schritt…', flush=True)
+            alter_handler = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, _abbrechen)
+        def _ausgabe(e):
+            if e.get('fehler'):
+                print(f"[FEHLER] {e['name']}: {e['fehler']}", flush=True)
+            elif e['zusammenfassung'] == 'neu' or e['titel'] == 'neu':
+                tag = 'DRY-RUN' if args.dry_run else 'OK'
+                titel_info = f" → {e['neuer_titel']}" if e.get('neuer_titel') else ''
+                print(f"[{tag}] {e['name']}: Zusammenfassung={e['zusammenfassung']}, Titel={e['titel']}{titel_info}", flush=True)
+        try:
+            ergebnis = app.nachholen(
+                limit=args.limit,
+                dry_run=args.dry_run,
+                pause=args.pause,
+                stop=stop,
+                fortschritt=_ausgabe,
+            )
+            print(
+                f"Fertig: {ergebnis['verarbeitet']} verarbeitet, "
+                f"{ergebnis['uebersprungen']} übersprungen, "
+                f"{ergebnis['fehler']} Fehler.",
+                flush=True,
+            )
+        except KeyboardInterrupt:
+            print('\nAbgebrochen.', flush=True)
+        finally:
+            if ist_hauptthread and alter_handler is not None:
+                signal.signal(signal.SIGINT, alter_handler)
+        return
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
     server.daemon_threads = True
     prefix = args.base_path.rstrip('/')
@@ -1613,6 +1872,8 @@ def main():
         threading.Thread(target=server.app.dashboard, daemon=True, name='dashboard-warmup').start()
     if args.daten and env('AUTO_WORTZEITEN', '1') == '1':
         threading.Thread(target=server.app.wortzeiten_automatisch, daemon=True, name='wortzeiten-alle').start()
+    if args.daten and env('AUTO_ZUSAMMENFASSUNG', '1') == '1' and os.environ.get('GROQ_API_KEY'):
+        threading.Thread(target=server.app.zusammenfassungen_automatisch, daemon=True, name='zusammenfassungen-auto').start()
     print(f'Stimmen prüfen: http://localhost:{args.port}', flush=True)
     try:
         server.serve_forever()
