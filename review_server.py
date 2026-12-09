@@ -302,6 +302,8 @@ class Anwendung:
             if base:
                 lokal_sigs.append(_datei_sig(base / 'transkripte' / eintrag['transkript']))
                 lokal_sigs.append(_datei_sig(base / 'stimmprofile' / (name + '.stimmen.json')))
+        lokale_datei = self._lokaler_audiopfad(eintrag.get('audio')) if eintrag.get('audio') else None
+        lokal_sigs.append((str(lokale_datei), _datei_sig(lokale_datei)) if lokale_datei else None)
         return (
             self._dashboard_sig(),
             _datei_sig(self.wortzeiten.pfad),
