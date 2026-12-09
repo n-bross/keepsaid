@@ -527,10 +527,28 @@ class Anwendung:
             'kompakt': True,
             'focus_block_id': focus_block_id,
             'block_zeiten': [[b['start'], b['end']] for b in alle_bloecke],
+            'sprecher_zeiten': self.sprecher_zeiten(d['bereiche']),
             'zusammenfassung': zusammenfassung,
         }
         if extra:
             out.update(extra)
+        return out
+
+    @staticmethod
+    def sprecher_zeiten(bereiche, luecke=1.5):
+        """Kompakte Redebeiträge je Stimme für die Sprecher-Zeitleiste: {id: [[start, ende], ...]}.
+
+        Direkt aufeinanderfolgende Bereiche derselben Stimme (Lücke < `luecke` s) zählen als ein Beitrag.
+        """
+        out = {}
+        for b in sorted(bereiche, key=lambda x: x['start']):
+            if b['speaker'] == '__unzugeordnet__' or b['end'] <= b['start']:
+                continue
+            liste = out.setdefault(b['speaker'], [])
+            if liste and b['start'] - liste[-1][1] < luecke:
+                liste[-1][1] = max(liste[-1][1], round(b['end'], 2))
+            else:
+                liste.append([round(b['start'], 2), round(b['end'], 2)])
         return out
 
     def audio_pfad(self, name, eintrag=None):
@@ -557,39 +575,14 @@ class Anwendung:
         cached = self._dashboard_cache
         if cached and cached[0] == sig:
             return cached[1]
-        # Alle Review-Tabellen einmalig im Batch laden statt N SQLite-Verbindungen pro Aufruf.
-        alle_reviews = self.stimmen.alle_reviews()
-        alle_aufteilungen = self.stimmen.alle_aufteilungen()
-        alle_korrekturen = self.stimmen.alle_textkorrekturen()
-        alle_mehrere = self.stimmen.alle_mehrere_personen()
-        moss_kurz = self.moss.alle_status_kurz()
-        neu_hat_daten = bool(self.neu.statistik()['fertig'])
+        batch = self._review_batch()
+        alle_reviews, alle_mehrere = batch['reviews'], batch['mehrere']
         offen, bestaetigt, stimmen_gesamt, fehler, mehrere_gesamt, offene_stimmen = [], 0, 0, 0, 0, 0
         # Der NAS liest diese kleinen JSON-Dateien lokal. Keine Audioabrufe.
         def zaehlen(eintrag):
             try:
                 name = eintrag['name']
-                profil = self.quelle.json('stimmprofile', name + '.stimmen.json')
-                text = self.quelle.json('transkripte', eintrag['transkript'])
-                modell = profil['modell']
-                original = original_bereiche(text)
-                basis = signatur(original)
-                korrekturen = [k for k in alle_aufteilungen.get((name, eintrag['transkript'], modell), [])
-                               if k['basis'] == basis]
-                hat_override = (
-                    neu_hat_daten
-                    or name in moss_kurz['hat_moss']
-                    or name in moss_kurz['hat_roh']
-                )
-                if hat_override and eintrag.get('audio'):
-                    lokale_datei = self._lokaler_audiopfad(eintrag['audio'])
-                    if lokale_datei:
-                        # Dieselben aktiven Segmente wie detail(), sonst stimmen Zähler und Sprung nicht.
-                        text = self.aktiver_text(
-                            name, lokale_datei, text,
-                            alle_korrekturen.get((name, eintrag['transkript']), {}),
-                        )[0]
-                bereiche = anwenden(mit_unbekannten_bereichen(original, text), korrekturen)
+                modell, text, bereiche = self._bereiche_fuer(eintrag, batch)
                 namen = alle_reviews.get((name, modell), {})
                 mehr = alle_mehrere.get((name, modell), set())
                 ids = {b['speaker'] for b in bereiche}
@@ -623,6 +616,106 @@ class Anwendung:
             'nicht_geladen': fehler,
         }
         self._dashboard_cache = (sig, result)
+        return result
+
+    def _review_batch(self):
+        """Alle Review-Tabellen einmalig laden statt N SQLite-Verbindungen pro Aufnahme."""
+        return {
+            'reviews': self.stimmen.alle_reviews(),
+            'aufteilungen': self.stimmen.alle_aufteilungen(),
+            'korrekturen': self.stimmen.alle_textkorrekturen(),
+            'mehrere': self.stimmen.alle_mehrere_personen(),
+            'moss': self.moss.alle_status_kurz(),
+            'neu_hat_daten': bool(self.neu.statistik()['fertig']),
+        }
+
+    def _bereiche_fuer(self, eintrag, batch):
+        """Aktive Sprecherbereiche einer Aufnahme wie in detail(), aber ohne Wortzeiten/Audio."""
+        name = eintrag['name']
+        profil = self.quelle.json('stimmprofile', name + '.stimmen.json')
+        text = self.quelle.json('transkripte', eintrag['transkript'])
+        modell = profil['modell']
+        original = original_bereiche(text)
+        basis = signatur(original)
+        korrekturen = [k for k in batch['aufteilungen'].get((name, eintrag['transkript'], modell), [])
+                       if k['basis'] == basis]
+        hat_override = (
+            batch['neu_hat_daten']
+            or name in batch['moss']['hat_moss']
+            or name in batch['moss']['hat_roh']
+        )
+        if hat_override and eintrag.get('audio'):
+            lokale_datei = self._lokaler_audiopfad(eintrag['audio'])
+            if lokale_datei:
+                # Dieselben aktiven Segmente wie detail(), sonst stimmen Zähler und Sprung nicht.
+                text = self.aktiver_text(
+                    name, lokale_datei, text,
+                    batch['korrekturen'].get((name, eintrag['transkript']), {}),
+                )[0]
+        return modell, text, anwenden(mit_unbekannten_bereichen(original, text), korrekturen)
+
+    def personen(self):
+        """Alle Personen mit ihren Aufnahmen, Sprechanteil und Redebeiträgen; plus offene Stimmen."""
+        sig = self._dashboard_sig()
+        cached = getattr(self, '_personen_cache', None)
+        if cached and cached[0] == sig:
+            return cached[1]
+        aufnahmen = self.aufnahmen()
+        batch = self._review_batch()
+        markierungen = self.stimmen.alle_markierungen()
+
+        def sammeln(eintrag):
+            try:
+                modell, _, bereiche = self._bereiche_fuer(eintrag, batch)
+            except (OSError, ValueError, KeyError, TypeError):
+                return eintrag, None
+            namen = batch['reviews'].get((eintrag['name'], modell), {})
+            marken = markierungen.get((eintrag['name'], modell), {})
+            stimmen = {}
+            for b in bereiche:
+                if b['speaker'] == '__unzugeordnet__':
+                    continue
+                st = stimmen.setdefault(b['speaker'], {'sprecher': b['speaker'], 'sekunden': 0.0,
+                                                       'beitraege': 0, 'start': b['start']})
+                st['sekunden'] += max(0.0, b['end'] - b['start'])
+                st['beitraege'] += 1
+                st['start'] = min(st['start'], b['start'])
+            for sp, st in stimmen.items():
+                st['sekunden'] = round(st['sekunden'], 1)
+                st['name'] = namen.get(sp)
+                st['status'] = 'benannt' if st['name'] else (marken.get(sp) or 'offen')
+            return eintrag, sorted(stimmen.values(), key=lambda x: x['start'])
+
+        personen = {n: {'name': n, 'aufnahmen': [], 'stimmen': [], 'sekunden': 0.0, 'beitraege': 0, 'zuletzt': None}
+                    for n in self.stimmen.namen()}
+        offen = []
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for eintrag, stimmen in pool.map(sammeln, aufnahmen):
+                if stimmen is None:
+                    continue
+                kopf = {'aufnahme': eintrag['name'], 'titel': eintrag.get('titel'),
+                        'aufgenommen': eintrag.get('aufgenommen'), 'dauer': eintrag.get('dauer')}
+                for st in stimmen:
+                    if st['status'] == 'offen':
+                        offen.append({**kopf, **st})
+                    if not st['name']:
+                        continue
+                    p = personen.setdefault(st['name'], {'name': st['name'], 'aufnahmen': [], 'stimmen': [],
+                                                         'sekunden': 0.0, 'beitraege': 0, 'zuletzt': None})
+                    p['stimmen'].append({**kopf, **st})
+                    p['sekunden'] += st['sekunden']
+                    p['beitraege'] += st['beitraege']
+        datum = lambda x: x.get('aufgenommen') or x['aufnahme']
+        for p in personen.values():
+            p['stimmen'].sort(key=datum, reverse=True)
+            # 'aufnahmen' bleibt eine Namensliste (MCP-Werkzeug "personen" zählt sie).
+            p['aufnahmen'] = list(dict.fromkeys(s['aufnahme'] for s in p['stimmen']))
+            p['sekunden'] = round(p['sekunden'], 1)
+            p['zuletzt'] = datum(p['stimmen'][0]) if p['stimmen'] else None
+        offen.sort(key=datum, reverse=True)
+        result = {'personen': sorted(personen.values(), key=lambda p: (-len(p['aufnahmen']), p['name'].casefold())),
+                  'offen': offen}
+        self._personen_cache = (sig, result)
         return result
 
     def schnellzuordnung(self, limit=50, modus='alle'):
@@ -1049,12 +1142,7 @@ class Handler(BaseHTTPRequestHandler):
                                    'kategorie': eintrag.get('kategorie'),
                                    'zusammenfassung': (self.app.zusammenfassungen.lesen(name, v['text']) or {}).get('text')})
             elif pfad == '/api/personen':
-                personen = {}
-                for (aufnahme, _), namen in self.app.stimmen.alle_reviews().items():
-                    for n in set(namen.values()):
-                        personen.setdefault(n, set()).add(aufnahme)
-                self.antwort(200, {'personen': [{'name': n, 'aufnahmen': sorted(a, reverse=True)}
-                                                for n, a in sorted(personen.items(), key=lambda x: (-len(x[1]), x[0].casefold()))]})
+                self.antwort(200, self.app.personen())
             elif pfad == '/api/orte':
                 self.antwort(200, self.app.kategorien.uebersicht(self.app.aufnahmen()))
             elif pfad == '/api/standort-jetzt':
@@ -1381,7 +1469,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.app.stimmen.bestaetigen(name, speaker, modell, neuer_name, sp_info['vektor'])
                 return self.antwort(200, {'ok': True, 'aktion': 'bestaetigen', 'aufnahme': name, 'sprecher': speaker, 'name': neuer_name.strip()})
             if pfad == '/api/person-umbenennen':
-                anzahl = self.app.stimmen.umbenennen(data.get('alt'), data.get('neu'))
+                anzahl = self.app.stimmen.umbenennen(data.get('alt'), data.get('neu'),
+                                                     zusammenfuehren=bool(data.get('zusammenfuehren')))
                 return self.antwort(200, {'ok': True, 'geaendert': anzahl, 'namen': self.app.stimmen.namen()})
             if pfad == '/api/neu-lokal':
                 if data.get('aktion') == 'holen':
