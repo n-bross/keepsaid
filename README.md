@@ -439,3 +439,34 @@ claude mcp add keepsaid -- python3 /pfad/zu/keepsaid/keepsaid_mcp.py
 Die erste Suche liest alle Transkripte einmal ein (einige Sekunden), danach kommen die
 Ergebnisse aus dem Zwischenspeicher. Hinweis: Die Lese-Endpunkte sind wie die übrige
 Review-Seite nur durch Tailscale geschützt.
+
+## Personen, Zusammenfassung zuerst und automatische Titel
+
+- **Aufnahme öffnen** zeigt zuerst die Zusammenfassung. Das Transkript und die Lesefassung liegen in eigenen Tabs. Ein Klick auf eine Sprecherstelle öffnet das Transkript an genau dieser Stelle.
+- **Personen in der Aufnahme**: Für jede erkannte Stimme gibt es eine Zeile mit Name (oder „Person N · benennen“), Zahl der Redebeiträge und einer Zeitleiste. Ein Klick auf die Zeitleiste springt im Player und im Transkript an die Stelle, ‹ und › springen von Beitrag zu Beitrag. Ein Klick auf den Namen hebt die Stellen im Transkript hervor und öffnet die Zuordnung (andere Person, unbekannt, keine Person, lösen, überall umbenennen).
+- **Personen** (Seitenleiste): alle Personen mit ihren Aufnahmen, Sprechanteil und Redebeiträgen, dazu alle Stimmen ohne Namen. Zuordnungen lassen sich dort ändern. Beim Umbenennen auf einen vorhandenen Namen fragt Keepsaid vor dem Zusammenführen nach.
+- **Titel**: Neue Aufnahmen bekommen automatisch eine Zusammenfassung und einen Titel, der daraus abgeleitet wird. Selbst gesetzte Titel (Stift neben dem Titel) und Titel aus der Soundcore-App werden nie überschrieben. „Automatisch“ im Titel-Editor gibt den Titel wieder frei.
+
+### Ausrollen auf das NAS
+
+1. Sicherung: `/mnt/App-Data/soundcore/review-state/` sichern (`stimmen.sqlite3`, `titel.sqlite3`, `zusammenfassungen.sqlite3`, `lesefassungen.sqlite3`).
+2. Diese Dateien nach `/mnt/App-Data/soundcore/review-app/` kopieren: `review_server.py`, `review_ui.html`, `stimmen.py`, `titel.py`, `zusammenfassung.py`, `lesefassung.py`. Neue Python-Module gibt es nicht. Die Schemaänderungen (`titel`: Spalten `quelle`/`basis`; `stimmen`: Tabelle `umbenennungen`) werden beim Start automatisch und idempotent angelegt.
+3. Optional in `review-app/.env`: `AUTO_ZUSAMMENFASSUNG=1` (Standard), `AUTO_ZUSAMMENFASSUNG_MINUTEN=15`, `AUTO_ZUSAMMENFASSUNG_TAGE=14` (der Hintergrundjob fasst nur Aufnahmen der letzten 14 Tage zusammen). Voraussetzung ist `GROQ_API_KEY`.
+4. `docker restart soundcore-review` und warten, bis `docker inspect -f '{{.State.Health.Status}}' soundcore-review` den Wert `healthy` meldet (wie in `deploy/enable_lesefassung.py`).
+5. Ältere Aufnahmen bewusst nachholen. Der Vorgang ist idempotent, Strg+C hält ihn an, ein erneuter Aufruf macht dort weiter:
+   ```sh
+   A="docker exec -it soundcore-review python3 /app/review_server.py --daten /daten --db /state/stimmen.sqlite3 --referenzen /app/sprecher_profile.json"
+   $A --nachholen --dry-run            # nur anzeigen, keine API-Aufrufe
+   $A --nachholen --limit 5            # Stichprobe
+   $A --nachholen --pause 2            # Rest; optional --seit 2026-01-01
+   ```
+
+### MCP-Server registrieren
+
+`keepsaid_mcp.py` liest nur und spricht mit der Review-API. In Claude Code:
+
+```sh
+claude mcp add keepsaid -e KEEPSAID_REVIEW_URL=<NAS-Review-URL>/review/ -- /pfad/zu/.venv/bin/python /pfad/zu/keepsaid_mcp.py
+```
+
+Umbenennungen und Zuordnungen wirken sofort auf Suche, Volltext und MCP-Antworten, weil alle über dieselbe Review-API laufen. `/api/personen` liefert `aufnahmen` weiterhin als Namensliste.
