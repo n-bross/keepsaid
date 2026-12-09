@@ -379,5 +379,18 @@ class AutoZusammenfassungServerTest(unittest.TestCase):
         self.assertEqual(detail2['titel_quelle'], 'soundcore')
 
 
+class SeitFilterTest(unittest.TestCase):
+    def test_seit_begrenzt_auf_neuere_aufnahmen(self):
+        from types import SimpleNamespace
+        app = SimpleNamespace(aufnahmen=lambda: [{'name': 'a', 'aufgenommen': '2026-01-01T10:00'},
+                                                 {'name': 'b', 'aufgenommen': '2026-12-01T10:00'}],
+                              zusammenfassungen=SimpleNamespace(alle=lambda: {}),
+                              titel=SimpleNamespace(eintraege=lambda: {}),
+                              zusammenfassen_und_benennen=lambda name, dry_run=False: {
+                                  'name': name, 'zusammenfassung': 'neu', 'titel': 'neu', 'neuer_titel': None})
+        res = Anwendung.nachholen(app, dry_run=True, seit='2026-06-01')
+        self.assertEqual([d['name'] for d in res['details']], ['b'])
+
+
 if __name__ == '__main__':
     unittest.main()

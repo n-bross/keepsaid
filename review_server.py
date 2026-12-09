@@ -1,5 +1,6 @@
 """Lokale Sprecherprüfung: .venv/bin/python review_server.py"""
 import argparse
+import datetime
 import gzip
 import hashlib
 import json
@@ -1157,10 +1158,11 @@ class Anwendung:
             'neuer_titel': neuer_titel,
         }
 
-    def nachholen(self, limit=None, dry_run=False, pause=2.0, stop=None, fortschritt=None):
-        """Idempotenter Backfill über alle Aufnahmen (neueste zuerst)."""
+    def nachholen(self, limit=None, dry_run=False, pause=2.0, stop=None, fortschritt=None, seit=None):
+        """Idempotenter Backfill über alle Aufnahmen (neueste zuerst); `seit` (JJJJ-MM-TT) begrenzt auf neuere."""
+        datum = lambda r: (r.get('aufgenommen') or r['name'])[:10]
         eintraege = sorted(
-            self.aufnahmen(),
+            (r for r in self.aufnahmen() if not seit or datum(r) >= seit),
             key=lambda r: r.get('aufgenommen') or r['name'],
             reverse=True,
         )
@@ -1248,7 +1250,13 @@ class Anwendung:
                 lade_env()
                 if os.environ.get('GROQ_API_KEY'):
                     self.aufnahmen(neu=True)
-                    self.nachholen(stop=stop)
+                    # Nur neue Aufnahmen automatisch; das Archiv läuft bewusst über --nachholen.
+                    try:
+                        tage = max(0, int(env('AUTO_ZUSAMMENFASSUNG_TAGE', '14') or 14))
+                    except ValueError:
+                        tage = 14
+                    seit = (datetime.date.today() - datetime.timedelta(days=tage)).isoformat() if tage else None
+                    self.nachholen(stop=stop, seit=seit)
             except Exception as exc:
                 print(f'Auto-Zusammenfassung: {exc}', file=sys.stderr, flush=True)
             roh = env('AUTO_ZUSAMMENFASSUNG_MINUTEN') or os.environ.get('AUTO_ZUSAMMENFASSUNG_MINUTEN') or '15'
@@ -1821,6 +1829,7 @@ def main():
     ap.add_argument('--nachholen', action='store_true', help='Fehlende Zusammenfassungen und Titel nachholen und beenden')
     ap.add_argument('--dry-run', action='store_true', help='Nur anzeigen, was --nachholen verarbeiten würde (ohne API-Aufrufe)')
     ap.add_argument('--limit', type=int, default=None, help='Maximale Anzahl zu verarbeitender Aufnahmen bei --nachholen')
+    ap.add_argument('--seit', help='Bei --nachholen nur Aufnahmen ab diesem Datum (JJJJ-MM-TT)')
     ap.add_argument('--pause', type=float, default=2.0, help='Pause in Sekunden zwischen API-Aufrufen bei --nachholen (Standard: 2.0)')
     args = ap.parse_args()
     lade_env()
@@ -1847,6 +1856,7 @@ def main():
         try:
             ergebnis = app.nachholen(
                 limit=args.limit,
+                seit=args.seit,
                 dry_run=args.dry_run,
                 pause=args.pause,
                 stop=stop,
