@@ -207,7 +207,9 @@ class AutoZusammenfassungServerTest(unittest.TestCase):
             self.assertEqual(self.app.titel.eintraege()['2026-04-02_10-00']['basis'], erwartete_basis)
 
             # Zweiter Lauf: vollständig idempotent, 0 verarbeitet, keine neuen API-Aufrufe
-            lauf2 = self.app.nachholen(pause=0)
+            # und kein teures detail() für bereits erledigte Aufnahmen.
+            with patch.object(self.app, 'detail', side_effect=AssertionError('detail() unnötig')):
+                lauf2 = self.app.nachholen(pause=0)
             self.assertEqual(lauf2['verarbeitet'], 0)
             self.assertEqual(lauf2['uebersprungen'], 2)
             self.assertEqual(lauf2['fehler'], 0)

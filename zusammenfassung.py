@@ -36,6 +36,11 @@ class Zusammenfassungen:
             row = db.execute('SELECT basis,text FROM zusammenfassungen WHERE aufnahme=?', (aufnahme,)).fetchone()
         return {'text': row[1], 'veraltet': row[0] != self.basis(text)} if row else None
 
+    def alle(self):
+        """{aufnahme: text} aller gespeicherten Zusammenfassungen (ohne Aktualitätsprüfung)."""
+        with closing(sqlite3.connect(self.pfad)) as db, db:
+            return dict(db.execute('SELECT aufnahme, text FROM zusammenfassungen'))
+
     def erstellen(self, aufnahme, text):
         if not text.strip():
             raise ValueError('Für diese Aufnahme gibt es noch keinen Text.')

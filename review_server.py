@@ -1170,12 +1170,29 @@ class Anwendung:
         fehler_in_folge = 0
         details = []
         braucht_pause = False
+        # Schnelle Vorprüfung nur über die Datenbanken: erledigte Aufnahmen nicht erst mit
+        # dem teuren detail() laden (die Hintergrundschleife läuft alle 15 Minuten über alles).
+        vorhandene = self.zusammenfassungen.alle()
+        titel_eintraege = self.titel.eintraege()
+
+        def erledigt(eintrag):
+            text = vorhandene.get(eintrag['name'])
+            if text is None:
+                return False
+            if eintrag.get('titel_quelle') in ('manuell', 'soundcore'):
+                return True
+            t = titel_eintraege.get(eintrag['name']) or {}
+            return t.get('quelle') == 'manuell' or (
+                t.get('quelle') == 'zusammenfassung' and t.get('basis') == hashlib.sha256(text.encode()).hexdigest())
 
         for eintrag in eintraege:
             if stop and stop.is_set():
                 break
             if limit is not None and verarbeitet >= limit:
                 break
+            if erledigt(eintrag):
+                uebersprungen += 1
+                continue
             if braucht_pause and pause and pause > 0 and not dry_run:
                 if stop:
                     if stop.wait(pause):
