@@ -40,7 +40,7 @@
 .voice-editor button{min-height:32px;padding:6px 11px;font-size:12px}
 .voice-editor .sep{flex-basis:100%;height:0}
 .voices-hidden{margin-top:8px;font-size:12px;color:var(--muted)}.voices-hidden button{font-size:12px;min-height:28px;padding:3px 8px;margin-left:4px}
-.voices-empty{font-size:13px;color:var(--muted);padding:12px 14px;border:1px dashed #d9d3e4;border-radius:12px;background:#fff}
+.voices-more{margin-top:6px;font-size:12px;min-height:30px;padding:5px 10px}.voices-empty{font-size:13px;color:var(--muted);padding:12px 14px;border:1px dashed #d9d3e4;border-radius:12px;background:#fff}
 .view-switch{display:flex;align-items:end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:26px 0 16px;border-bottom:1px solid var(--line)}
 .tabs{display:flex;gap:2px}
 .tabs [role=tab]{border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;padding:10px 14px 9px;font-size:14px;font-weight:560;color:var(--muted);margin-bottom:-1px}
@@ -55,7 +55,7 @@
 .summary-empty{color:var(--muted);font-size:14px;line-height:1.7;max-width:60ch}
 .summary-stale{display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--warn-bg);color:var(--warn);border-radius:9px;padding:8px 12px;font-size:12px;margin-bottom:14px}
 .summary-stale button{min-height:28px;padding:4px 10px;font-size:12px}
-.segment.voice-dim{opacity:.42}
+.segment.voice-dim{opacity:.42}.segment.voice-hit{box-shadow:inset 3px 0 0 var(--accent)}
 .segment.flash{animation:flash 1.6s ease-out}
 @keyframes flash{0%{background:#e9e2f7;border-color:#cdbfee}100%{background:transparent}}
 @media(prefers-reduced-motion:reduce){.segment.flash{animation:none;background:#f0edf9}}
@@ -154,7 +154,7 @@ let triageData=null,triageIndex=0,triageFilter='alle',triageSelected='',triageDo
 let orteData=null,regelEntwurf=null;
 let statsFenster=10,honchoData=null,honchoSelected=new Set(),honchoFilter='alle',honchoSearch='',honchoTimer=null,searchTimer=null;
 const viewCache={};
-let recordingTab='summary',selectedVoice=null,showHiddenVoices=false,pendingJump=null,personenData=null,personSelected=null,personQuery='',personEditing=null,renameOpen=false;
+let recordingTab='summary',selectedVoice=null,showHiddenVoices=false,showAllVoices=false,pendingJump=null,personenData=null,personSelected=null,personQuery='',personEditing=null,renameOpen=false;
 const PAGE_SIZE=40,drafts=new Map(),personDrafts=new Map(),textOpen=new Set(),nameEdits=new Map(),wordRemoval=new Set(),wordUndo=new Map(),wordSaving=new Set();
 
 function el(tag,cls,text){const x=document.createElement(tag);if(cls)x.className=cls;if(text!==undefined)x.textContent=text;return x}
@@ -169,6 +169,7 @@ function pauseAudio(){document.querySelectorAll('audio').forEach(a=>a.pause())}
 function timeLabel(t){const centis=Math.round((t||0)*100);return `${Math.floor(centis/6000)}:${String(Math.floor(centis/100)%60).padStart(2,'0')}.${String(centis%100).padStart(2,'0')}`}
 function recordingDate(r){if(r.aufgenommen){const d=new Date(r.aufgenommen);if(!Number.isNaN(d.getTime()))return new Intl.DateTimeFormat('de-DE',{dateStyle:'medium',timeStyle:'short'}).format(d)}const m=(r.name||'').match(/^(\d{4})-(\d{2})-(\d{2})_(\d{2})(\d{2})/);return m?`${m[3]}.${m[2]}.${m[1]} · ${m[4]}:${m[5]}`:(r.name||'')}
 function durationLabel(t){const seconds=Math.max(0,Math.round(t||0));return `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')} min`}
+function talkTime(t){const m=Math.round((t||0)/60);return m<60?`${Math.max(m,t>0?1:0)} min`:`${Math.floor(m/60)} h ${m%60} min`}
 function clockInput(t){return timeLabel(t).replace('.',',')}
 function parseClock(value){const m=String(value).trim().match(/^(\d+):([0-5]?\d)(?:[.,](\d{1,3}))?$/);return m?Number(m[1])*60+Number(m[2])+Number('0.'+(m[3]||'0')):NaN}
 function namedPerson(sp){return sp.name&&!/^Person\s+\d+$/i.test(sp.name.trim())}
@@ -300,7 +301,7 @@ function renderNewTranscript(){
 function person(id){return detail.sprecher.find(s=>s.id===id)}
 function personNumber(id){return detail.sprecher.findIndex(s=>s.id===id)+1}
 function personLabel(id){return person(id)?.name||(id==='__unzugeordnet__'?'Noch ohne Sprecher':`Person ${personNumber(id)||'?'}`)}
-function initials(name){return name.trim().split(/\s+/).slice(0,2).map(x=>Array.from(x)[0]||'').join('').toUpperCase()}
+function initials(name){return name.trim().split(/\s+/).map(x=>(x.match(/[\p{L}\p{N}?]/u)||[''])[0]).filter(Boolean).slice(0,2).join('').toUpperCase()}
 function dot(name){return el('span','person-dot',initials(name))}
 function heading(r){const row=$('#title-row');if(row.dataset.editing!==r.name){delete row.dataset.editing;const h=el('h1','',r.titel||'Aufnahme ohne Titel');h.id='title';const src=titleSource(r);if(src)h.title=src;row.replaceChildren(h,pencil('Titel ändern',()=>editTitle(r)))}$('#recording-date').textContent=recordingDate(r)+(r.quelle?` · ${r.quelle}`:'');renderCategory(recordings.find(x=>x.name===r.name)||r)}
 function titleSource(r){return {manuell:'Von dir gesetzter Titel',zusammenfassung:'Automatisch aus der Zusammenfassung',ki:'Automatisch aus dem Transkript',soundcore:'Titel aus der Soundcore-App'}[r.titel_quelle]||''}
@@ -975,16 +976,16 @@ function renderHoncho(){
 }
 
 // ── Externer Audio- & Transkript-Import ────────────────────────────────────
-async function showPersonen(name){
+async function showPersonen(name,keepStatus=false){
   readingOpen=false;clearTimeout(readingTimer);detailRequest?.abort();summaryController?.abort();releasePlayer();++loadId;clearTimeout(wordTimer);pauseAudio();
-  setActiveNav('personen');status('');
+  setActiveNav('personen');if(!keepStatus)status('');
   if(name!==undefined){personSelected=name;personEditing=null;renameOpen=false}
   const root=$('#personen-view');
   if(personenData)renderPersonen();else root.replaceChildren(el('div','loading','Personen und ihre Aufnahmen werden geladen …'));
   try{const d=await api('api/personen');if(currentView!=='personen')return;personenData=d;renderPersonen()}
   catch(e){if(currentView==='personen'&&!personenData)root.replaceChildren(el('div','empty',e.message),button('Erneut laden','',()=>showPersonen()))}
 }
-async function refreshPersonen(select){personenData=null;viewCache.dashboard=null;if(select!==undefined)personSelected=select;await showPersonen()}
+async function refreshPersonen(select){personenData=null;viewCache.dashboard=null;if(select!==undefined)personSelected=select;personEditing=null;await showPersonen(undefined,true)}
 function renderPersonen(){
   const root=$('#personen-view'),d=personenData;root.replaceChildren();
   const people=d.personen,open=d.offen||[];
@@ -997,7 +998,7 @@ function renderPersonen(){
   const items=el('div');
   const fill=()=>{items.replaceChildren();const q=personQuery.toLocaleLowerCase('de-DE');
     if(open.length&&!q){const b=button('','people-item open-voices',()=>{personSelected='__offen__';personEditing=null;renameOpen=false;renderPersonen()});b.setAttribute('aria-current',String(personSelected==='__offen__'));const tx=el('span','people-text');tx.append(el('strong','','Stimmen ohne Namen'),el('small','',`${open.length} in ${new Set(open.map(o=>o.aufnahme)).size} Aufnahmen`));b.append(dot('?'),tx);items.append(b)}
-    for(const p of people){if(q&&!p.name.toLocaleLowerCase('de-DE').includes(q))continue;const b=button('','people-item',()=>{personSelected=p.name;personEditing=null;renameOpen=false;renderPersonen()});b.setAttribute('aria-current',String(personSelected===p.name));paintPerson(b,p.name);const tx=el('span','people-text');tx.append(el('strong','',p.name),el('small','',p.aufnahmen.length?`${p.aufnahmen.length} ${p.aufnahmen.length===1?'Aufnahme':'Aufnahmen'} · ${durationLabel(p.sekunden)}`:'Nur Referenzstimme'));b.append(dot(p.name),tx);items.append(b)}
+    for(const p of people){if(q&&!p.name.toLocaleLowerCase('de-DE').includes(q))continue;const b=button('','people-item',()=>{personSelected=p.name;personEditing=null;renameOpen=false;renderPersonen()});b.setAttribute('aria-current',String(personSelected===p.name));paintPerson(b,p.name);const tx=el('span','people-text');tx.append(el('strong','',p.name),el('small','',p.aufnahmen.length?`${p.aufnahmen.length} ${p.aufnahmen.length===1?'Aufnahme':'Aufnahmen'} · ${talkTime(p.sekunden)}`:'Nur Referenzstimme'));b.append(dot(p.name),tx);items.append(b)}
     if(!items.children.length)items.append(el('p','loading','Keine passende Person.'))};
   search.oninput=()=>{personQuery=search.value;fill()};
   fill();side.append(search,items);
@@ -1019,7 +1020,7 @@ function voiceRecRow(item,{named,name,onDone}){
 }
 function renderPerson(root,p){
   const head=el('div','person-head'),txt=el('div'),big=dot(p.name);paintPerson(head,p.name);
-  txt.append(el('h2','',p.name),el('small','',p.aufnahmen.length?`${p.aufnahmen.length} ${p.aufnahmen.length===1?'Aufnahme':'Aufnahmen'} · ${p.beitraege} Redebeiträge · ${durationLabel(p.sekunden)} gesprochen`+(p.zuletzt?` · zuletzt ${recordingDate({aufgenommen:p.zuletzt,name:p.zuletzt})}`:''):'Noch keiner Aufnahme zugeordnet.'));
+  txt.append(el('h2','',p.name),el('small','',p.aufnahmen.length?`${p.aufnahmen.length} ${p.aufnahmen.length===1?'Aufnahme':'Aufnahmen'} · ${p.beitraege} Redebeiträge · ${talkTime(p.sekunden)} gesprochen`+(p.zuletzt?` · zuletzt ${recordingDate({aufgenommen:p.zuletzt,name:p.zuletzt})}`:''):'Noch keiner Aufnahme zugeordnet.'));
   const actions=el('div','head-actions');actions.append(button(renameOpen?'Abbrechen':'Umbenennen',renameOpen?'quiet':'',()=>{renameOpen=!renameOpen;renderPersonen()}));
   head.append(big,txt,actions);root.append(head);
   if(renameOpen){
@@ -1037,7 +1038,8 @@ function renderPerson(root,p){
 function renderOpenVoices(root,open){
   const head=el('div','person-head'),txt=el('div');txt.append(el('h2','','Stimmen ohne Namen'),el('small','','Benenne eine Stimme oder markiere sie als „keine Person“. Die Schnellzuordnung spielt dazu Hörproben ab.'));
   const actions=el('div','head-actions');actions.append(button('Schnellzuordnung öffnen','',()=>showTriage()));head.append(dot('?'),txt,actions);root.append(head);
-  const list=el('ul','person-recs');for(const item of open)list.append(voiceRecRow(item,{named:false,name:null,onDone:()=>refreshPersonen()}));root.append(list);
+  const list=el('ul','person-recs');root.append(list);
+  const page=start=>{const end=Math.min(open.length,start+50);for(const item of open.slice(start,end))list.append(voiceRecRow(item,{named:false,name:null,onDone:()=>refreshPersonen()}));if(end<open.length){const more=button(`Weitere ${Math.min(50,open.length-end)} von ${open.length-end} anzeigen`,'quiet voices-more',()=>{more.remove();page(end)});root.append(more)}};page(0);
 }
 async function showOrte(){
   readingOpen=false;clearTimeout(readingTimer);detailRequest?.abort();summaryController?.abort();releasePlayer();++loadId;clearTimeout(wordTimer);pauseAudio();
@@ -1237,7 +1239,7 @@ async function loadRecordingPage(nextPage){
 
 async function choose(name,reset=true,focusSegment=null){
   readingOpen=false;clearTimeout(readingTimer);++readingRequest;
-  if(reset||selected!==name){selectedVoice=null;showHiddenVoices=false}
+  if(reset||selected!==name){selectedVoice=null;showHiddenVoices=false;showAllVoices=false}
   detailRequest?.abort();summaryController?.abort();
   const controller=new AbortController();detailRequest=controller;
   const id=++loadId;pauseAudio();
@@ -1324,8 +1326,10 @@ function renderVoices(){
   const named=all.filter(namedPerson).length,open=all.filter(sp=>!namedPerson(sp)&&!sp.keine_person&&!sp.mehrere_personen).length;
   const head=el('div','voices-head');head.append(el('h2','','Personen'),el('small','',!all.length?'':open?`${named} benannt · ${open} noch ohne Namen`:`${named} ${named===1?'Person':'Personen'} benannt`));root.append(head);
   if(!voices.length){root.append(el('p','voices-empty',all.length?'Alle Stimmen sind als „keine Person“ markiert.':'In dieser Aufnahme wurde noch keine Stimme erkannt.'))}
-  const list=el('ol','voice-list'),total=Math.max(1,detail.dauer||1);
-  for(const sp of voices){
+  const list=el('ol','voice-list'),total=Math.max(1,detail.dauer||1),LIMIT=5;
+  // Viele Stimmen nicht alle zeigen: die Hauptsprecher zuerst, der Rest auf Wunsch.
+  const shown=showAllVoices||voices.length<=LIMIT+1?voices:voices.filter((sp,i)=>i<LIMIT||sp.id===selectedVoice);
+  for(const sp of shown){
     const isNamed=namedPerson(sp),name=voiceName(sp),times=voiceTimes(sp.id),row=el('li','voice-row'+(isNamed?'':' unnamed-row'));row.dataset.voice=sp.id;
     const chip=button('','voice-chip'+(isNamed?'':' unnamed'),()=>toggleVoice(sp.id));chip.setAttribute('aria-pressed',String(selectedVoice===sp.id));chip.append(dot(isNamed?sp.name:'?'),el('span','voice-name',name));
     if(isNamed){paintPerson(chip,sp.name);paintPerson(row,sp.name)}
@@ -1343,6 +1347,7 @@ function renderVoices(){
     list.append(row);
   }
   if(voices.length)root.append(list);
+  if(shown.length<voices.length||showAllVoices&&voices.length>LIMIT+1){const rest=voices.length-shown.length,b=button(showAllVoices?'Weniger anzeigen':`${rest} weitere ${rest===1?'Stimme':'Stimmen'} mit wenig Redeanteil anzeigen`,'quiet voices-more',()=>{showAllVoices=!showAllVoices;renderVoices()});b.setAttribute('aria-expanded',String(showAllVoices));root.append(b)}
   if(hidden.length){const p=el('p','voices-hidden',`${hidden.length} ${hidden.length===1?'Stimme ist':'Stimmen sind'} als „keine Person“ markiert.`);p.append(button(showHiddenVoices?'Ausblenden':'Anzeigen','quiet',()=>{showHiddenVoices=!showHiddenVoices;renderVoices()}));root.append(p)}
   updateVoicePlayhead($('#main-audio').currentTime||0);
 }
@@ -1361,7 +1366,8 @@ function voiceEditor(sp,{aufnahme,named,name,keine,mehrere,inPerson=false,onDone
   return box;
 }
 function toggleVoice(id){selectedVoice=selectedVoice===id?null:id;renderVoices();applyVoiceFocus();if(selectedVoice&&recordingTab==='transcript'&&!document.querySelector('#segments .segment:not(.voice-dim)')){const t=voiceTimes(id)[0];if(t)revealTime(t[0])}}
-function applyVoiceFocus(){for(const card of document.querySelectorAll('#segments .segment')){const seg=(detail?.bloecke||[]).find(b=>'segment-'+b.id===card.id);card.classList.toggle('voice-dim',Boolean(selectedVoice&&seg&&!speakerIds(seg).includes(selectedVoice)))}}
+// Hervorheben nach Zeit wie in der Zeitleiste: Blöcke ordnen kurze Einwürfe sonst dem Hauptsprecher zu.
+function applyVoiceFocus(){const times=selectedVoice?voiceTimes(selectedVoice):[];for(const card of document.querySelectorAll('#segments .segment')){const seg=(detail?.bloecke||[]).find(b=>'segment-'+b.id===card.id);let on=true;if(selectedVoice&&seg){const a0=seg.playback_start??seg.start,b0=seg.playback_end??seg.end;on=speakerIds(seg).includes(selectedVoice)||times.some(([a,b])=>Math.min(b,b0)-Math.max(a,a0)>.2)}card.classList.toggle('voice-dim',!on);card.classList.toggle('voice-hit',Boolean(selectedVoice&&on))}}
 function nearestTime(times,t){let best=null,dist=Infinity;for(const [a,b] of times){const d=t<a?a-t:(t>b?t-b:0);if(d<dist){dist=d;best=t>=a&&t<=b?t:a}}return best??t}
 function jumpVoice(id,dir){const times=voiceTimes(id);if(!times.length)return;const now=$('#main-audio').currentTime||0;let target;if(dir>0)target=(times.find(([a])=>a>now+.3)||times[0])[0];else{const before=times.filter(([a])=>a<now-1.5);target=(before[before.length-1]||times[times.length-1])[0]}selectedVoice=id;renderVoices();jumpTo(target)}
 async function jumpTo(t,play=true){if(!Number.isFinite(t))return;if(play&&detail?.hat_audio!==false)seekAudio(t);updateVoicePlayhead(t);await revealTime(t)}
