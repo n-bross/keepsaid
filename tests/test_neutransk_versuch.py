@@ -33,6 +33,7 @@ class NeutranskVersuchTest(unittest.TestCase):
             return {'words':[{'word':'Hallo','start':.1,'end':.5}],'segments':[]}
         with patch('neutransk.subprocess.check_output',return_value=b'{"format":{"duration":"2"}}'), \
              patch('neutransk.subprocess.run',return_value=SimpleNamespace(stdout=b'wav')), \
+             patch('neutransk.filterkette',return_value='anull'), \
              patch('neutransk.Wortzeiten.transkribieren',side_effect=ersetzen):
             with self.assertRaises(Uebernommen):self.neu.verarbeiten(job)
         ersatz=self.row()

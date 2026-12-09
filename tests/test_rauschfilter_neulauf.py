@@ -1,5 +1,6 @@
 import json
 import math
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 
+import rauschfilter
 from neutransk import Neutranskription
 from rauschfilter import wav_bereinigen
 from hoerfassungen import Hoerfassungen
@@ -16,6 +18,8 @@ import test_aufteilung
 
 
 class RauschfilterTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which(rauschfilter.ffmpeg()) and rauschfilter.MODELL.is_file(),
+                         'ffmpeg oder Rauschfilter-Modell fehlt')
     def test_neural_filter_reduces_stationary_noise_without_time_shift(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);src=root/'noise.wav';out=root/'clean.wav'
@@ -73,6 +77,7 @@ class NeulaufTest(unittest.TestCase):
         data={'segments':[{'start':0,'end':1,'text':'Hallo'}],'words':[{'word':'Hallo','start':.1,'end':.8}]}
         with patch('neutransk.subprocess.check_output',return_value=b'{"format":{"duration":"2"}}'), \
              patch('neutransk.subprocess.run',return_value=SimpleNamespace(stdout=b'wav')), \
+             patch('neutransk.filterkette',return_value='anull'), \
              patch('neutransk.Wortzeiten.transkribieren',return_value=data) as asr:
             self.neu.verarbeiten(row)
             asr.assert_called_once()

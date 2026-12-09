@@ -69,6 +69,8 @@ class Stimmen:
             # art: 'mehrere' = gemischter Cluster, 'keine' = keine Person (Geräusch, Fernseher, egal).
             if 'art' not in {r[1] for r in db.execute('PRAGMA table_info(mehrere_personen)')}:
                 db.execute("ALTER TABLE mehrere_personen ADD COLUMN art TEXT NOT NULL DEFAULT 'mehrere'")
+            # Umbenennungen von Personen, die nur als Referenzstimme (sprecher_profile.json) existieren.
+            db.execute('CREATE TABLE IF NOT EXISTS umbenennungen (alt TEXT PRIMARY KEY, neu TEXT NOT NULL)')
             db.execute('''CREATE TABLE IF NOT EXISTS erkennung_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 zeitpunkt TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -106,7 +108,9 @@ class Stimmen:
                 seeds = json.loads(self.referenzen.read_text())
             except (OSError, ValueError):
                 seeds = {}
+            alias = self._umbenennungen()
             for name, p in seeds.items():
+                name = alias.get(name, name)
                 if isinstance(p, dict) and p.get('modell') == modell:
                     try:
                         kandidaten.setdefault(name, []).append((None, normalisiert(p.get('vektor'))))
@@ -273,12 +277,28 @@ class Stimmen:
         belegt = {int(m.group(1)) for n in self.namen() if (m := re.fullmatch(r'Unbekannt (\d+)', n))}
         return f'Unbekannt {next(i for i in range(1, len(belegt) + 2) if i not in belegt)}'
 
-    def umbenennen(self, alt, neu):
-        """Eine Person in allen Aufnahmen umbenennen (z.B. wenn der Name wieder einfällt)."""
+    def umbenennen(self, alt, neu, zusammenfuehren=False):
+        """Eine Person in allen Aufnahmen umbenennen (z.B. wenn der Name wieder einfällt).
+
+        Gibt es den Zielnamen schon als andere Person, wird nur mit zusammenfuehren=True
+        zusammengeführt; sonst Konflikt (HTTP 409), damit nichts versehentlich verschmilzt.
+        """
         alt = alt.strip() if isinstance(alt, str) else ''
         neu = neu.strip() if isinstance(neu, str) else ''
         if not alt or not 1 <= len(neu) <= 120:
             raise ValueError('Bitte einen Namen mit 1–120 Zeichen eingeben.')
+        if neu == alt:
+            raise ValueError('Der neue Name ist identisch mit dem bisherigen.')
+        vorhanden = self.namen()
+        if alt not in vorhanden:
+            raise ValueError(f'„{alt}“ ist keiner Aufnahme zugeordnet.')
+        # Reine Groß-/Kleinschreibungs-Korrektur derselben Person ist keine Kollision.
+        ziel = next((n for n in vorhanden if n != alt and n.casefold() == neu.casefold()), None)
+        if ziel is not None:
+            if not zusammenfuehren:
+                raise Konflikt(f'„{ziel}“ gibt es schon. Beim Zusammenführen werden alle Stimmen von „{alt}“ „{ziel}“ zugeordnet.')
+            neu = ziel
+        seeds = self._seed_namen()
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             anzahl = 0
@@ -286,10 +306,32 @@ class Stimmen:
                 anzahl += db.execute(f'UPDATE {tabelle} SET name=? WHERE name=?', (neu, alt)).rowcount
             db.execute('UPDATE erkennung_log SET name=? WHERE name=?', (neu, alt))
             db.execute('UPDATE erkennung_log SET top1_name=? WHERE top1_name=?', (neu, alt))
-        if not anzahl:
-            raise ValueError(f'„{alt}“ ist keiner Aufnahme zugeordnet.')
+            # Referenzstimmen behalten ihren Dateinamen; der Alias zeigt auf den neuen Namen.
+            db.execute('UPDATE umbenennungen SET neu=? WHERE neu=?', (neu, alt))
+            if alt in seeds:
+                db.execute('INSERT OR REPLACE INTO umbenennungen VALUES (?,?)', (alt, neu))
+            db.execute('DELETE FROM umbenennungen WHERE alt=neu')
         self._invalidate()
         return anzahl
+
+    def _umbenennungen(self):
+        with self.db() as db:
+            return dict(db.execute('SELECT alt, neu FROM umbenennungen').fetchall())
+
+    def _seed_namen(self):
+        try:
+            seeds = json.loads(self.referenzen.read_text()) if self.referenzen.exists() else {}
+        except (OSError, ValueError):
+            seeds = {}
+        return set(seeds) if isinstance(seeds, dict) else set()
+
+    def alle_markierungen(self):
+        """{(aufnahme, modell): {sprecher: 'mehrere'|'keine'}}"""
+        out = {}
+        with self.db() as db:
+            for r in db.execute('SELECT aufnahme, modell, sprecher, art FROM mehrere_personen'):
+                out.setdefault((r['aufnahme'], r['modell']), {})[r['sprecher']] = r['art']
+        return out
 
     def alle_mehrere_personen(self):
         out = {}
@@ -332,10 +374,11 @@ class Stimmen:
         return out
 
     def namen(self):
-        seeds = json.loads(self.referenzen.read_text()) if self.referenzen.exists() else {}
+        alias = self._umbenennungen()
+        seeds = {alias.get(n, n) for n in self._seed_namen()}
         with self.db() as db:
             namen = {r[0] for r in db.execute('SELECT name FROM beispiele UNION SELECT name FROM manuelle_namen')}
-        return sorted(namen | set(seeds), key=str.casefold)
+        return sorted(namen | seeds, key=str.casefold)
 
     def vorschlaege(self, vektor, modell, ausschluss=None, limit=3):
         v = normalisiert(vektor)
